@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 
 const root = resolve(import.meta.dirname, '..');
 const venvPython = join(root, '.venv', 'bin', 'python');
+const PIP_INDEX = 'https://pypi.tuna.tsinghua.edu.cn/simple';
 
 function run(command, args) {
   const result = spawnSync(command, args, { cwd: root, stdio: 'inherit' });
@@ -38,6 +39,6 @@ if (!existsSync(venvPython)) {
 }
 
 process.stdout.write('正在安装免费行情与本地服务依赖…\n');
-run(venvPython, ['-m', 'pip', 'install', '--upgrade', 'pip']);
-run(venvPython, ['-m', 'pip', 'install', '-r', 'backend/requirements.txt']);
+run(venvPython, ['-m', 'pip', 'install', '-i', PIP_INDEX, '--upgrade', 'pip']);
+run(venvPython, ['-m', 'pip', 'install', '-i', PIP_INDEX, '-r', 'backend/requirements.txt']);
 process.stdout.write('本地数据服务已准备好。\n');
