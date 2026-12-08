@@ -1,6 +1,17 @@
 const backendUrl = (process.env.STOCK_BACKEND_URL?.trim() || `http://127.0.0.1:${process.env.STOCK_BACKEND_PORT || '8000'}`).replace(/\/$/, '');
 const runSecret = process.env.DAILY_RUN_SECRET?.trim() || '';
 
+function formatDetail(detail) {
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    const messages = detail
+      .map((item) => (item && typeof item === 'object' && typeof item.msg === 'string' ? item.msg : null))
+      .filter(Boolean);
+    if (messages.length) return messages.join('；');
+  }
+  return '';
+}
+
 async function readJson(response) {
   const raw = await response.text();
   let body;
@@ -9,7 +20,7 @@ async function readJson(response) {
   } catch {
     throw new Error(`数据服务返回了无法解析的内容（HTTP ${response.status}）`);
   }
-  if (!response.ok) throw new Error(body.error || body.detail || `HTTP ${response.status}`);
+  if (!response.ok) throw new Error(body.error || formatDetail(body.detail) || `HTTP ${response.status}`);
   return body;
 }
 

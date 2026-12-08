@@ -66,7 +66,7 @@ export function MarketOverviewView({ today, data, loading, onRefresh }: MarketOv
       {hero}
 
       {data.stale ? <p className="market-warning" role="status">实时行情暂不可用，当前展示 {shortTradeDate(data.tradeDate)} 的缓存快照（取得于 {timestamp(data.updatedAt)}），并非最新行情。</p>
-        : data.dataStatus?.quotes?.state === 'fallback' && <p className="market-warning" role="status">东方财富暂不可用，已自动切换腾讯证券行情。</p>}
+        : data.dataStatus?.quotes?.state === 'fallback' && <p className="market-warning" role="status">{data.dataStatus.quotes.message || '东方财富暂不可用，已自动切换腾讯证券行情。'}</p>}
 
       <div className="market-kpi-grid">
         <article className="market-kpi market-kpi-dark">
@@ -143,7 +143,7 @@ export function MarketOverviewView({ today, data, loading, onRefresh }: MarketOv
       </div>
 
       <div className="market-footnote">
-        <p>主力资金流优先使用东方财富，失败时使用腾讯证券逐股资金汇总；不同来源口径不完全一致，图中按实际来源标注。A 股成交额为全市场行情快照汇总。实时量能同比优先使用东方财富指数分时，失败时切换腾讯指数分时，盘中对比前一交易日同一时点累计成交额；涨跌停数量按不同板块常用阈值估算。</p>
+        <p>全市场快照优先使用腾讯证券（覆盖沪深京并含真实 PE-TTM），失败时回退东方财富备用线路。沪深历史量能优先使用腾讯指数日线，失败时依次切换 BaoStock 与东方财富。主力资金流与实时量能同比优先使用东方财富，失败时自动切换腾讯证券；不同来源口径不完全一致，图中按实际来源标注。涨跌停数量按不同板块常用阈值估算。</p>
         {warnings.length > 0 && <p className="market-warning">数据提示：{warnings.join('；')}</p>}
       </div>
     </section>

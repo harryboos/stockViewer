@@ -8,4 +8,9 @@ const child = spawn(resolve(root, '.venv/bin/python'), ['-m', 'backend.probe_sou
   cwd: root, stdio: 'inherit', env: process.env,
 });
 child.on('error', () => { process.stderr.write('无法启动行情检查，请先运行 npm run setup\n'); process.exitCode = 1; });
-child.on('exit', (code) => { process.exitCode = code ?? 1; });
+child.on('exit', (code, signal) => { process.exitCode = code ?? (signal ? 1 : 1); });
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill(signal);
+  });
+}

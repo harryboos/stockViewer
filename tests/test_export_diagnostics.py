@@ -190,6 +190,25 @@ RemoteDisconnected: retry later
         with self.assertRaises(exporter.ExportError):
             exporter.check_known_secrets([path], self.redactor)
 
+    def test_non_http_proxy_and_dsn_credentials_are_redacted_and_collected(self):
+        text = "proxy=socks5://alice:supersecret@10.0.0.1:1080 dsn=postgresql://bob:p@ssword@db:5432/app"
+        clean = self.redactor.text(text)
+        for leaked in ("alice", "supersecret", "bob", "p@ssword"):
+            self.assertNotIn(leaked, clean)
+        self.assertIn("socks5://[REDACTED]@", clean)
+        self.assertIn("postgresql://[REDACTED]@", clean)
+
+        result = subprocess.run(
+            [sys.executable, "-c", exporter.CONTAINER_CODE, "secrets"],
+            env={**os.environ, "ALL_PROXY": "socks5h://proxyuser:proxypass@10.0.0.1:1080", "DATABASE_URL": "sqlite:///app/db"},
+            capture_output=True, text=True, check=True,
+        )
+        collected = json.loads(result.stdout)
+        self.assertIn("proxyuser", collected)
+        self.assertIn("proxypass", collected)
+        self.assertIn("socks5h://proxyuser:proxypass@10.0.0.1:1080", collected)
+        self.assertNotIn("sqlite:///app/db", collected)
+
 
 if __name__ == "__main__":
     unittest.main()

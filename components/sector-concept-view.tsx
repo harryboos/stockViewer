@@ -142,6 +142,12 @@ export function SectorConceptView({ today, data, loading, onRefresh }: SectorCon
   return (
     <section className="content market-page sector-page page-enter">
       {hero}
+      {(data.usingCachedSnapshot || data.refreshError) && (
+        <p className="market-warning" role="status">
+          {data.usingCachedSnapshot ? `板块实时刷新失败，当前展示 ${shortTradeDate(data.tradeDate)} 的最近成功缓存，并非最新行情。` : '板块数据仅部分更新。'}
+          {data.refreshError ? ` ${data.refreshError}` : ''}
+        </p>
+      )}
 
       <div className="market-kpi-grid sector-kpi-grid">
         <article className="market-kpi market-kpi-dark"><span className="market-kpi-icon">行</span><div><small>{data.sourceProvider === 'ths' ? '样本上涨行业' : '上涨行业'}</small><strong>{data.summary.risingIndustryCount}<i> / {data.summary.industryCount}</i></strong><p>{data.sourceProvider === 'ths' ? '同花顺公开行业样本' : '东方财富行业板块口径'}</p></div></article>

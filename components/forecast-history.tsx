@@ -11,6 +11,7 @@ import { startPolling } from '@/lib/polling';
 import { submissionMessage, type SubmissionFailure } from '@/lib/task-submission';
 import { ForecastEvaluation } from './forecast-evaluation';
 import { CONCEPT_MODEL_LABEL, researchModelLabel } from '@/lib/concept-model';
+import { safeHttpUrl } from '@/lib/safe-url';
 
 const benchmarks = [['sh000001', '上证指数'], ['sh000688', '科创50']] as const;
 
@@ -48,8 +49,8 @@ export function HistoryReportTable({ entry, days }: { entry: HistoryEntry; days:
         <td><span>{item.entryDate || (item.dataStatus === 'waiting_for_close' ? '等待首个交易日收盘' : item.dataStatus === 'unavailable' ? '行情核对未完成' : '等待核对收盘行情')}<br />— {item.exitDate || '—'}</span><small>计划到期 {item.targetDate}</small>{(item.returnPct === null || item.dataStatus === 'unavailable') && <small>{item.note}</small>}</td>
         <td><strong className={tone(item.returnPct)}>{percent(item.returnPct)}</strong><small>{item.status === 'completed' ? '到期收益' : '阶段表现 · 不计统计'}</small>
           <details className="feedback-price-detail"><summary>波动与价格依据</summary><p>首日开盘 {price(item.entryPrice)} → 末日收盘 {price(item.exitPrice)}</p><p>期间最高涨幅 {percent(item.maxRisePct)}<br />期间最低涨幅 {percent(item.maxFallPct)}<br />收盘最大回撤 {percent(item.maxDrawdownPct)}</p><p>{item.note}</p>
-            {item.url && <a href={item.url} target="_blank" rel="noreferrer">{item.source || '概念行情来源'}</a>}
-            {benchmarks.map(([code, label]) => { const source = item.benchmarks[code]; return <p key={code}>{label}：{price(source?.entryPrice)} → {price(source?.exitPrice)}{source?.url && <> · <a href={source.url} target="_blank" rel="noreferrer">{source.source || '行情来源'}</a></>}</p>; })}
+            {(() => { const itemUrl = safeHttpUrl(item.url)?.href; return itemUrl ? <a href={itemUrl} target="_blank" rel="noopener noreferrer">{item.source || '概念行情来源'}</a> : null; })()}
+            {benchmarks.map(([code, label]) => { const source = item.benchmarks[code]; const sourceUrl = safeHttpUrl(source?.url)?.href; return <p key={code}>{label}：{price(source?.entryPrice)} → {price(source?.exitPrice)}{sourceUrl && <> · <a href={sourceUrl} target="_blank" rel="noopener noreferrer">{source?.source || '行情来源'}</a></>}</p>; })}
             {item.checkedAt && <small>核对于 {timestamp(item.checkedAt)}（北京时间）</small>}
           </details>
         </td>
@@ -145,7 +146,7 @@ export function ForecastHistory({ finishedAt, renderResearch }: { finishedAt?: s
         <button className="feedback-original-button" aria-expanded={selected === entry.id} onClick={() => { setDetailError(null); setReport(null); setSelected(value => value === entry.id ? null : entry.id); }}>{selected === entry.id ? '收起当时预测' : '查看当时概念数据、强势股与预测依据'}</button>
         {selected === entry.id && <div className="feedback-original"><p className="concept-ai-data-note">以下保留发布时的行情、判断和来源，用于对照当时的预测依据。</p>{detailError ? <p className="concept-ai-error" role="alert">{detailError}</p> : report?.id === entry.id ? renderResearch(report.result) : <p className="concept-ai-state">正在读取当时的原始预测…</p>}</div>}
       </article>)}
-      {data.page !== page && <p className="concept-ai-state">正在读取这一页…</p>}
+      {data.page !== page && !error && <p className="concept-ai-state">正在读取这一页…</p>}
       {data.totalReports > data.pageSize && <nav className="feedback-pagination" aria-label="历史预测分页"><button disabled={page <= 1} onClick={() => { setSelected(null); setPage(value => value - 1); }}>上一页</button><span>第 {page} / {Math.ceil(data.totalReports / data.pageSize)} 页</span><button disabled={page >= Math.ceil(data.totalReports / data.pageSize)} onClick={() => { setSelected(null); setPage(value => value + 1); }}>下一页</button></nav>}
       {data.refresh.error && <p className="concept-ai-error" role="alert">{data.refresh.error}</p>}
       <p className="concept-ai-provider">{data.refresh.finishedAt ? `最近核对 ${timestamp(data.refresh.finishedAt)} · ` : ''}服务运行期间每日 16:20—22:20 按小时核对，启动时补查；较早未完成的记录会分批补查。预测档案长期保留。</p>

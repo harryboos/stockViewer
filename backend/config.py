@@ -79,4 +79,5 @@ SCHEDULER = SchedulerSettings(
 )
 
 DATABASE_PATH = Path(os.getenv("STOCK_VIEWER_DB", PROJECT_ROOT / "data" / "stockviewer.sqlite3"))
+SPOT_DATA_SOURCE = os.getenv("SPOT_DATA_SOURCE", "tencent").strip().lower()
 SECTOR_DATA_SOURCE = os.getenv("SECTOR_DATA_SOURCE", "ths").strip().lower()

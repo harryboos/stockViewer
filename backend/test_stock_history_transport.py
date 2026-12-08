@@ -84,7 +84,10 @@ class StockHistoryTransportTests(unittest.TestCase):
             self.assertEqual(len(self.read(query)), 1)
 
     def test_akshare_and_baostock_failure_reaches_research_as_waiting_not_missing(self):
-        service = MarketDataService()
+        tencent, eastmoney = Mock(), Mock()
+        tencent.stock_history.side_effect = RuntimeError("private tencent response")
+        eastmoney.stock_history.side_effect = RuntimeError("private eastmoney response")
+        service = MarketDataService(eastmoney_client=eastmoney, tencent_client=tencent)
         akshare, baostock = Mock(), Mock()
         akshare.stock_zh_a_hist.side_effect = RuntimeError("private upstream response")
         baostock.query_history_k_data_plus.return_value = self.query(error_code="10002007")
@@ -112,7 +115,9 @@ class StockHistoryTransportTests(unittest.TestCase):
                 self.assertNotIn("private", str(caught.exception))
 
     def test_batch_keeps_healthy_symbols_and_retries_only_failed_ones(self):
-        service = MarketDataService()
+        tencent = Mock()
+        tencent.stock_history.side_effect = RuntimeError("offline")
+        service = MarketDataService(tencent_client=tencent)
         client = Mock()
         client.query_history_k_data_plus.side_effect = [self.query([self.bar()]), self.query(error_code="10002007")]
         recovered = [{"date": "20260902", "close": 12}]
@@ -124,7 +129,9 @@ class StockHistoryTransportTests(unittest.TestCase):
         fallback.assert_called_once_with("000001", 420)
 
     def test_batch_still_excludes_failed_symbols_without_aborting_other_stocks(self):
-        service = MarketDataService()
+        tencent = Mock()
+        tencent.stock_history.side_effect = RuntimeError("offline")
+        service = MarketDataService(tencent_client=tencent)
         client = Mock()
         client.query_history_k_data_plus.side_effect = [self.query([self.bar()]), self.query(error_code="10002007")]
         with (patch.object(service, "_baostock_session", return_value=nullcontext(client)),

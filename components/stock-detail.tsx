@@ -1,6 +1,7 @@
 'use client';
 
-import { shortTradeDate, percent, timestamp } from '@/lib/format';
+import { shortTradeDate, percent, timestamp, tone } from '@/lib/format';
+import { safeHttpUrl } from '@/lib/safe-url';
 
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useResearch } from '@/lib/use-research';
@@ -46,18 +47,22 @@ function Detail({ code, close }: { code: string; close: () => void }) {
   const series = useResearch<StockSeries>(`/api/research/stock?code=${code}&part=history`);
   const news = useResearch<StockNews>(`/api/research/stock?code=${code}&part=news`);
   useEffect(() => {
-    const prior = document.activeElement as HTMLElement | null;
-    dialog.current?.showModal();
-    return () => prior?.focus();
+    const element = dialog.current;
+    const prior = document.activeElement;
+    if (element && !element.open) element.showModal();
+    return () => {
+      if (element?.open) element.close();
+      if (prior instanceof HTMLElement) prior.focus();
+    };
   }, []);
-  return <dialog ref={dialog} className="stock-detail-dialog" onCancel={event => { event.preventDefault(); close(); }} onClick={event => { if (event.target === event.currentTarget) close(); }} aria-labelledby="stock-detail-title">
-    <div className="stock-detail-inner"><header className="research-heading"><div><p className="eyebrow">个股研究</p><h2 id="stock-detail-title">{profile.data?.stock.name || code} <small>{code}</small></h2></div><button className="refresh-button" onClick={close} autoFocus>关闭</button></header>
+  return <dialog ref={dialog} className="stock-detail-dialog" onCancel={event => { event.preventDefault(); close(); }} onMouseDown={event => { if (event.target === event.currentTarget) close(); }} aria-labelledby="stock-detail-title">
+    <div className="stock-detail-inner" onMouseDown={event => event.stopPropagation()}><header className="research-heading"><div><p className="eyebrow">个股研究</p><h2 id="stock-detail-title">{profile.data?.stock.name || code} <small>{code}</small></h2></div><button className="refresh-button" onClick={close} autoFocus>关闭</button></header>
       <ResearchError error={profile.error} retry={profile.refresh} />
-      {profile.data?.quote && <div className="research-metrics"><strong>{profile.data.quote.close.toFixed(2)}</strong><strong className={(profile.data.quote.pctChg ?? 0) >= 0 ? 'up-text' : 'down-text'}>{percent(profile.data.quote.pctChg)}</strong><span>{profile.data.stock.industry || '行业待补'} · 行情 {shortTradeDate(profile.data.quote.tradeDate)} · {profile.data.quote.source}</span></div>}
+      {profile.data?.quote && <div className="research-metrics"><strong>{profile.data.quote.close.toFixed(2)}</strong><strong className={tone(profile.data.quote.pctChg)}>{percent(profile.data.quote.pctChg)}</strong><span>{profile.data.stock.industry || '行业待补'} · 行情 {shortTradeDate(profile.data.quote.tradeDate)} · {profile.data.quote.source}</span></div>}
       <section><h3>走势与成交量</h3><ResearchError error={series.error} retry={series.refresh} />{series.data ? <><CandleChart rows={series.data.rows} /><p className="data-note">{series.data.source} · 读取于 {timestamp(series.data.asOf)}{series.data.warning && ` · ${series.data.warning}`}</p></> : !series.error && <p className="concept-ai-state">正在按需读取日线…</p>}</section>
       <section><h3>关联概念</h3><p className="data-note">{profile.data?.conceptScope}</p><div className="research-chips">{profile.data?.concepts.map(item => <span key={item.code}>{item.name}<small>{timestamp(item.asOf)} · {item.source}</small></span>)}</div>{profile.data && !profile.data.concepts.length && <p>暂未采集到可靠的概念关联，不据名称推断。</p>}</section>
       <section><h3>哪些策略曾选中过它</h3>{profile.data?.selections.length ? <div className="research-records">{profile.data.selections.map((item, index) => <article key={`${item.date}-${item.strategy}-${index}`}><strong>{item.date} · {item.strategy}</strong><p>{item.reason}</p></article>)}</div> : <p>已保存的策略记录中暂无该股票。</p>}</section>
-      <section><h3>相关新闻</h3><ResearchError error={news.error} retry={news.refresh} />{news.data?.items.map(item => <article className="research-news" key={item.id}><a href={item.url} target="_blank" rel="noreferrer">{item.title}</a><small>{item.source} · {timestamp(item.publishedAt)}</small><p>{item.excerpt}</p></article>)}{news.data && !news.data.items.length && <p>暂未检索到近期匹配报道。</p>}{!news.data && !news.error && <p>正在读取新闻，其他资料可先查看…</p>}</section>
+      <section><h3>相关新闻</h3><ResearchError error={news.error} retry={news.refresh} />{news.data?.items.map(item => { const safeUrl = safeHttpUrl(item.url)?.href; return <article className="research-news" key={item.id}>{safeUrl ? <a href={safeUrl} target="_blank" rel="noopener noreferrer">{item.title}</a> : <strong>{item.title}</strong>}<small>{item.source} · {timestamp(item.publishedAt)}</small><p>{item.excerpt}</p></article>; })}{news.data && !news.data.items.length && <p>暂未检索到近期匹配报道。</p>}{!news.data && !news.error && <p>正在读取新闻，其他资料可先查看…</p>}</section>
     </div>
   </dialog>;
 }

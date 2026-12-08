@@ -24,7 +24,7 @@ def source_unavailable_batch(values: dict) -> bool:
                                       for item in finished)
 
 
-def universe_for(report: dict, *, create: bool = False) -> dict | None:
+def universe_for(report: dict, *, create: bool = False, saved_universes: dict[int, dict] | None = None) -> dict | None:
     concepts = report["result"].get("concepts", [])
     provider = single_provider(concepts)
     frozen = report["result"].get("comparisonUniverse")
@@ -42,10 +42,15 @@ def universe_for(report: dict, *, create: bool = False) -> dict | None:
 
     if frozen and frozen.get("boards"):
         return matching(frozen)
-    with database.connection() as db:
-        row = db.execute("SELECT * FROM comparison_universes WHERE report_id=?", (report["id"],)).fetchone()
-    if row:
-        return matching({"asOf": row["as_of"], "scope": row["scope"], "boards": json.loads(row["boards_json"])})
+    if saved_universes is not None:
+        cached_row = saved_universes.get(report["id"])
+        if cached_row is not None:
+            return matching(cached_row)
+    else:
+        with database.connection() as db:
+            row = db.execute("SELECT * FROM comparison_universes WHERE report_id=?", (report["id"],)).fetchone()
+        if row:
+            return matching({"asOf": row["as_of"], "scope": row["scope"], "boards": json.loads(row["boards_json"])})
     if not create:
         return None
     available = latest_universe(provider)
@@ -68,14 +73,31 @@ def refresh_comparisons(progress) -> dict:
     now = datetime.now(database.CHINA_TZ)
     closed = last_closed_day(now)
     with database.connection() as db:
-        ids = [row[0] for row in db.execute("SELECT id FROM forecast_reports ORDER BY id")]
+        report_rows = db.execute("""SELECT id, run_date, published_at, model, prompt_version, overview_json, checked_at,
+            COALESCE(json_extract(result_json, '$.payload.comparisonUniverse'),
+                     json_extract(result_json, '$.comparisonUniverse')) AS comparison_universe_json,
+            COALESCE(json_extract(result_json, '$.payload.evaluationPlan'),
+                     json_extract(result_json, '$.evaluationPlan')) AS evaluation_plan_json
+            FROM forecast_reports ORDER BY id""").fetchall()
+        saved_universes = {
+            row["report_id"]: {"asOf": row["as_of"], "scope": row["scope"], "boards": json.loads(row["boards_json"])}
+            for row in db.execute("SELECT report_id, as_of, scope, boards_json FROM comparison_universes")
+        }
         saved = {(row["report_id"], row["code"], row["horizon_days"]): (json.loads(row["result_json"]), row["updated_at"])
                  for row in db.execute("SELECT * FROM comparison_outcomes")}
     pending, priorities = [], {}
     unavailable, invalid_windows = 0, 0
-    for report_id in ids:
-        report = get_report(report_id)
-        universe = universe_for(report, create=True)
+    for row in report_rows:
+        report_id = row["id"]
+        result = json.loads(row["overview_json"])
+        if row["comparison_universe_json"]:
+            result["comparisonUniverse"] = json.loads(row["comparison_universe_json"])
+        if row["evaluation_plan_json"]:
+            result["evaluationPlan"] = json.loads(row["evaluation_plan_json"])
+        report = {"id": report_id, "runDate": row["run_date"], "publishedAt": row["published_at"],
+                  "model": row["model"], "promptVersion": row["prompt_version"],
+                  "result": result, "checkedAt": row["checked_at"]}
+        universe = universe_for(report, create=True, saved_universes=saved_universes)
         if universe is None:
             unavailable += 1
             continue

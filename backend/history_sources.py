@@ -49,6 +49,8 @@ def history_covers_window(rows: list[dict], start: str, end: str, calendar: tupl
     query a database or remote service. Without a calendar covering the range,
     weekday holidays may conservatively trigger another provider read.
     """
+    if start > end:
+        return False
     available = {row["date"] for row in rows}
     if calendar and calendar[0] <= start and calendar[-1] >= end:
         return bool(rows) and all(day in available for day in calendar if start <= day <= end)

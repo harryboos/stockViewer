@@ -49,14 +49,15 @@ def clean_text(value: Any, limit: int = 300) -> str:
 
 
 class ConceptResearchClient(EastmoneyClient):
-    def _json(self, urls: list[str], params: dict[str, Any], callback: str | None = None) -> dict:
+    def _json(self, urls: list[str], params: dict[str, Any], callback: str | None = None,
+              *, timeout_seconds: float = 25.0) -> dict:
         # Try every host directly before the environment proxy. Previously the
         # last host was only tried via a potentially broken system proxy.
         urls = list(dict.fromkeys(urls))
         routes = [(url, False) for url in urls] + [
             (url, True) for url in urls if requests.utils.get_environ_proxies(url)
         ]
-        deadline = time.monotonic() + 25
+        deadline = time.monotonic() + max(0.5, timeout_seconds)
         reason = "没有可用响应"
         for url, trust_env in routes:
             remaining = deadline - time.monotonic()
@@ -89,6 +90,8 @@ class ConceptResearchClient(EastmoneyClient):
         provider = concept_provider(code)
         if provider is None:
             raise ValueError("概念代码格式不正确")
+        if not isinstance(trade_date, str) or not re.fullmatch(r"\d{8}", trade_date):
+            raise ValueError("行情日期格式不正确")
         end = datetime.strptime(trade_date, "%Y%m%d")
         cache_key = f"concept_history:{code}:{trade_date}:v{CONCEPT_HISTORY_CACHE_VERSION}"
         try:
@@ -142,7 +145,7 @@ class ConceptResearchClient(EastmoneyClient):
         data = payload.get("data") or {}
         if not isinstance(data, dict) or str(data.get("code")) != code:
             raise RuntimeError("概念日线标的代码不匹配")
-        by_date = {}
+        raw_rows, extras = [], {}
         first, last = (end - timedelta(days=60)).strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
         for raw in data.get("klines") or []:
             fields = str(raw).split(",")
@@ -151,13 +154,19 @@ class ConceptResearchClient(EastmoneyClient):
             valid = normalize_bars([fields[:5]], first, last)
             if not valid:
                 continue
-            row = valid[0]
-            day = row["date"].replace("-", "")
+            raw_rows.append(fields[:5])
             amount = number_or_none(fields[6])
-            by_date[day] = {"date": day, "close": row["close"],
-                            "amount": amount if amount is not None and amount >= 0 else None,
-                            "pctChg": number_or_none(fields[8])}
-        rows = [by_date[day] for day in sorted(by_date)][-40:]
+            extras[valid[0]["date"]] = {
+                "amount": amount if amount is not None and amount >= 0 else None,
+                "pctChg": number_or_none(fields[8]),
+            }
+        # Pass the entire list together so normalize_bars can detect and drop conflicting dates.
+        rows = [
+            {"date": row["date"].replace("-", ""), "close": row["close"],
+             "amount": extras.get(row["date"], {}).get("amount"),
+             "pctChg": extras.get(row["date"], {}).get("pctChg")}
+            for row in normalize_bars(raw_rows, first, last)
+        ][-40:]
         self._save_history(cache_key, trade_date, rows)
         return rows
 
@@ -197,9 +206,14 @@ class ConceptResearchClient(EastmoneyClient):
         unique = {row["code"]: row for row in rows}
         return sorted(unique.values(), key=lambda row: (-row["pctChg"], -row["amount"], row["code"]))[:8]
 
-    def news(self, name: str, code: str) -> list[dict]:
-        terms, _ = research_terms(name)
-        keyword = terms[1] if len(terms) > 1 else terms[0]
+    def news(self, name: str, code: str, *, expand_terms: bool = True, timeout_seconds: float = 25.0) -> list[dict]:
+        from .research_prompt import publication_time
+        if expand_terms:
+            terms, _ = research_terms(name)
+            keyword = terms[1] if len(terms) > 1 else terms[0]
+        else:
+            terms = [name]
+            keyword = name
         params = {"cb": "conceptResearch", "param": json.dumps({
             "uid": "", "keyword": keyword, "type": ["cmsArticleWebOld"],
             "client": "web", "clientType": "web", "clientVersion": "curr",
@@ -207,19 +221,24 @@ class ConceptResearchClient(EastmoneyClient):
                       "pageIndex": 1, "pageSize": 20, "preTag": "", "postTag": ""}},
         }, ensure_ascii=False)}
         url = "https://search-api-web.eastmoney.com/search/jsonp"
-        payload = self._json([url, url], params, "conceptResearch")
+        payload = self._json([url, url], params, "conceptResearch", timeout_seconds=timeout_seconds)
         now = datetime.now(database.CHINA_TZ)
         result = {}
         for raw in (payload.get("result") or {}).get("cmsArticleWebOld") or []:
+            if not isinstance(raw, dict):
+                continue
             title, content = clean_text(raw.get("title"), 180), clean_text(raw.get("content"), 1600)
             article = str(raw.get("code") or "")
-            try:
-                published = datetime.fromisoformat(str(raw.get("date")))
-                if published.tzinfo is None:
-                    published = published.replace(tzinfo=database.CHINA_TZ)
-            except ValueError:
+            published, precision = publication_time(raw.get("date"))
+            if published is None:
                 continue
-            if (not article.isdigit() or not title or not any(term.casefold() in (title + content).casefold() for term in terms)
+            haystack = f"{title} {content}".casefold()
+            matched = any(
+                re.search(r"(?<![a-z0-9_])" + re.escape(term.casefold()) + r"(?![a-z0-9_])", haystack)
+                if term.isascii() else term.casefold() in haystack
+                for term in terms
+            )
+            if (not (article.isascii() and article.isdigit()) or not title or not matched
                     or not now - timedelta(days=30) <= published <= now):
                 continue
             result[article] = {
@@ -227,7 +246,7 @@ class ConceptResearchClient(EastmoneyClient):
                 "url": f"https://finance.eastmoney.com/a/{article}.html",
                 "source": clean_text(raw.get("mediaName"), 60) or "东方财富资讯",
                 "publishedAt": published.isoformat(timespec="seconds"),
-                "publishedAtPrecision": "date" if re.fullmatch(r"\d{4}-\d{2}-\d{2}|\d{8}", str(raw.get("date", "")).strip()) else "second",
+                "publishedAtPrecision": precision,
             }
         return sorted(result.values(), key=lambda row: row["publishedAt"], reverse=True)[:5]
 
@@ -346,7 +365,7 @@ def candidate_view(board: dict, history: list[dict], stocks: list[dict], warning
                       "url": "https://q.10jqka.com.cn/gn/" if concept_provider(code) == "ths" else f"https://quote.eastmoney.com/bk/90.{code}.html",
                       "excerpt": "见本卡片行情指标与成份股快照"}],
     }
-    if history and history[-1].get("historySource"):
+    if not forecast and history and history[-1].get("historySource"):
         candidate["evidence"].append({"id": f"{code}:history", "kind": "data", "title": "概念历史日线",
                                       "source": history[-1]["historySource"], "publishedAt": overview["updatedAt"],
                                       "url": history[-1]["historyUrl"], "excerpt": "同来源、同代码概念指数历史表现"})

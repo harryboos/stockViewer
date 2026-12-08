@@ -3,17 +3,28 @@ import { NextRequest, NextResponse } from 'next/server';
 const backendBaseUrl = process.env.STOCK_BACKEND_URL?.trim() || 'http://127.0.0.1:8000';
 const responseHeaders = { 'Cache-Control': 'no-store' };
 
+function formatDetail(detail: unknown): string | null {
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    const messages = detail
+      .map((item) => (item && typeof item === 'object' && 'msg' in item && typeof item.msg === 'string' ? item.msg : null))
+      .filter((msg): msg is string => Boolean(msg));
+    if (messages.length) return messages.join('；');
+  }
+  return null;
+}
+
 export async function forwardToBackend(
   request: NextRequest,
   path: string,
   options: { useServerDailySecret?: boolean } = {},
 ) {
+  const origin = request.headers.get('origin');
+  const fetchSite = request.headers.get('sec-fetch-site');
   if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method)) {
-    const origin = request.headers.get('origin');
-    const fetchSite = request.headers.get('sec-fetch-site');
     // Browsers set this forbidden header from the public origin, including
     // deployments where a trusted gateway terminates HTTPS before Vinext.
-    if (fetchSite === 'cross-site'
+    if (fetchSite === 'cross-site' || fetchSite === 'same-site'
       || (origin && origin !== request.nextUrl.origin && fetchSite !== 'same-origin')) {
       return NextResponse.json({ error: '不允许跨站修改数据或运行策略' }, { status: 403, headers: responseHeaders });
     }
@@ -24,8 +35,14 @@ export async function forwardToBackend(
   const contentType = request.headers.get('content-type');
   if (contentType) headers.set('content-type', contentType);
   const suppliedSecret = request.headers.get('x-daily-run-secret');
-  const serverSecret = options.useServerDailySecret ? process.env.DAILY_RUN_SECRET?.trim() : null;
-  if (serverSecret || suppliedSecret) headers.set('x-daily-run-secret', serverSecret || suppliedSecret || '');
+  const isSameOrigin = fetchSite === 'same-origin' || (origin !== null && origin === request.nextUrl.origin);
+  // Only inject the server's run secret for verified same-origin browser requests
+  // that did not supply their own header; non-browser callers must supply it explicitly.
+  const serverSecret = options.useServerDailySecret && !suppliedSecret && isSameOrigin
+    ? process.env.DAILY_RUN_SECRET?.trim()
+    : null;
+  const forwardedSecret = suppliedSecret ?? serverSecret;
+  if (forwardedSecret) headers.set('x-daily-run-secret', forwardedSecret);
 
   // Disconnects must also cancel the upstream connection and response body,
   // otherwise closing a tab leaves expensive reads alive until the deadline.
@@ -53,7 +70,8 @@ export async function forwardToBackend(
       return NextResponse.json({ error: '本地数据服务返回了无效的数据格式' }, { status: 502, headers: responseHeaders });
     }
     if (payload && typeof payload === 'object' && 'detail' in payload && !('error' in payload)) {
-      payload = { ...payload, error: String((payload as { detail: unknown }).detail) };
+      const detailMessage = formatDetail((payload as { detail: unknown }).detail);
+      if (detailMessage) payload = { ...payload, error: detailMessage };
     }
     return NextResponse.json(payload, { status: response.status, headers: responseHeaders });
   } catch (error) {

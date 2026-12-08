@@ -1,6 +1,6 @@
 .git
 .gitignore
-.env*
+**/.env*
 !.env.example
 *.tsbuildinfo
 .next
@@ -16,6 +16,6 @@ node_modules
 npm-debug.log*
 outputs
 work
-__pycache__
-*.pyc
-.DS_Store
+**/__pycache__
+**/*.pyc
+**/.DS_Store

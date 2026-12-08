@@ -14,6 +14,7 @@ import { OperationsView } from '@/components/research-panels';
 import { DailyDigest } from '@/components/daily-digest';
 import { errorMessage, isAbortError, jsonFetch } from '@/lib/client-api';
 import { formatChinaDate } from '@/lib/format';
+import { startPolling } from '@/lib/polling';
 import { useWatchlist } from '@/lib/use-watchlist';
 import { buildStrategySummary } from '@/lib/strategy-summary';
 import {
@@ -49,7 +50,9 @@ export default function Home() {
   const [errors, setErrors] = useState<Partial<Record<ActiveTab, string>>>({});
   const setError = useCallback((value: string, tab: ActiveTab = 'watchlist') => setErrors(current => ({ ...current, [tab]: value })), []);
   const [aiSubmitting, setAiSubmitting] = useState(false);
+  const [aiPollRevision, setAiPollRevision] = useState(0);
   const aiSubmitLock = useRef(false);
+  const stopAiPollingRef = useRef<(() => void) | null>(null);
   const strategyLock = useRef(false);
   const marketLock = useRef(false);
   const sectorLock = useRef(false);
@@ -57,8 +60,12 @@ export default function Home() {
 
   useEffect(() => { window.scrollTo({ top: 0, behavior: 'instant' }); }, [activeTab]);
 
-  const updateSource = useCallback((dataSource: SystemStatus['dataSource']) => {
-    setStatus(current => current ? { ...current, dataSource } : current);
+  const updateSource = useCallback((dataSource: SystemStatus['dataSource'], hasQuotes: boolean) => {
+    setStatus(current => current ? {
+      ...current,
+      dataSource,
+      providers: { ...current.providers, marketData: current.providers.marketData || hasQuotes },
+    } : current);
   }, []);
   const watchlist = useWatchlist(updateSource, setError, setToast);
   const { stocks, loading, busy: watchlistBusy } = watchlist;
@@ -87,9 +94,7 @@ export default function Home() {
         { signal: controller.signal },
       ).then((data) => {
         if (controller.signal.aborted) return;
-        setSearchResults(data.stocks.filter(
-          (item) => !stocks.some((stock) => stock.tsCode === item.tsCode),
-        ));
+        setSearchResults(data.stocks);
       }).catch((reason) => {
         if (!controller.signal.aborted && !isAbortError(reason)) setToast(errorMessage(reason, '搜索失败'));
       }).finally(() => {
@@ -100,7 +105,12 @@ export default function Home() {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [addQuery, modalOpen, stocks]);
+  }, [addQuery, modalOpen]);
+
+  const visibleSearchResults = useMemo(
+    () => searchResults.filter((item) => !stocks.some((stock) => stock.tsCode === item.tsCode)),
+    [searchResults, stocks],
+  );
 
   const loadStrategies = useCallback(async (force = false) => {
     if (strategyLock.current) return;
@@ -128,35 +138,41 @@ export default function Home() {
 
   async function generateAi(provider?: AiProvider, failedOnly = false) {
     if (aiSubmitLock.current) return;
-    aiSubmitLock.current = true; setAiSubmitting(true); setError('', 'strategies');
+    aiSubmitLock.current = true;
+    stopAiPollingRef.current?.();
+    setAiSubmitting(true); setError('', 'strategies');
     const params = new URLSearchParams();
     if (provider) params.set('provider', provider);
     if (failedOnly) params.set('failed_only', 'true');
+    let failed = false;
     try {
       const result = await jsonFetch<{ runs: AiRunView[] }>(`/api/strategies/ai?${params}`, { method: 'POST' });
       setAiRuns(result.runs);
-    } catch (cause) { setError(errorMessage(cause, 'AI 生成失败，稍后检查运行状态'), 'strategies'); }
-    finally { aiSubmitLock.current = false; setAiSubmitting(false); }
+    } catch (cause) {
+      failed = true;
+      setError(errorMessage(cause, 'AI 生成失败，稍后检查运行状态'), 'strategies');
+    } finally {
+      aiSubmitLock.current = false;
+      setAiSubmitting(false);
+      if (failed) setAiPollRevision(value => value + 1);
+    }
   }
 
   const hasRunningAi = aiRuns.some((run) => run.status === 'running');
   useEffect(() => {
-    if (!hasRunningAi && !aiSubmitting) return;
-    const controller = new AbortController();
-    let timer: number;
-    const poll = async () => {
-      try {
-        const data = await jsonFetch<{ runs: AiRunView[] }>('/api/strategies/ai', { signal: controller.signal });
-        if (!controller.signal.aborted) setAiRuns(data.runs);
-      } catch {
+    if (aiSubmitting || (!hasRunningAi && aiPollRevision === 0)) return;
+    const stop = startPolling<{ runs: AiRunView[] }>({
+      read: signal => jsonFetch<{ runs: AiRunView[] }>('/api/strategies/ai', { signal, cache: 'no-store' }),
+      onValue: data => setAiRuns(data.runs),
+      onError: () => {
         // A temporary connection failure should not trigger another paid run.
-      } finally {
-        if (!controller.signal.aborted) timer = window.setTimeout(poll, 5000);
-      }
-    };
-    timer = window.setTimeout(poll, 3000);
-    return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [hasRunningAi, aiSubmitting]);
+      },
+      interval: latest => latest?.runs.some(run => run.status === 'running') ? 5000 : 0,
+      retryInterval: 5000,
+    });
+    stopAiPollingRef.current = stop;
+    return () => { stop(); if (stopAiPollingRef.current === stop) stopAiPollingRef.current = null; };
+  }, [hasRunningAi, aiSubmitting, aiPollRevision]);
 
   const rerunStrategies = useCallback(() => {
     void loadStrategies(true);
@@ -315,7 +331,7 @@ export default function Home() {
           query={addQuery}
           searching={searching}
           adding={watchlistBusy}
-          results={searchResults}
+          results={visibleSearchResults}
           onQueryChange={updateAddQuery}
           onAdd={(stock) => void addStock(stock)}
           onClose={() => { setModalOpen(false); updateAddQuery(''); }}

@@ -77,7 +77,7 @@ def normalize_search_results(payload: dict, code: str) -> list[dict]:
             published, precision = publication_time(row.get("publish_date"))
         except ValueError:
             continue
-        if (address.scheme not in ("http", "https") or not address.hostname or address.username
+        if (address.scheme not in ("http", "https") or not address.hostname or address.username or address.password
                 or published is None or not now - timedelta(days=30) <= published <= now):
             continue
         title, content = clean_text(row.get("title"), 200), clean_text(row.get("content"), 1600)
@@ -126,7 +126,13 @@ async def enrich_world_news(evidence: dict, key: str, *, forecast: bool = False)
             if not sources:
                 try:
                     sources = await asyncio.wait_for(
-                        asyncio.to_thread(client.news, candidate["name"], candidate["code"]), timeout=10,
+                        asyncio.to_thread(
+                            client.news,
+                            candidate["name"],
+                            candidate["code"],
+                            timeout_seconds=SEARCH_TIMEOUT_SECONDS,
+                        ),
+                        timeout=SEARCH_TIMEOUT_SECONDS,
                     )
                 except (TimeoutError, RuntimeError, ValueError, KeyError, TypeError):
                     pass

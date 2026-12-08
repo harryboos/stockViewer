@@ -67,8 +67,8 @@ export const PUBLIC_STRATEGY_META = {
   hot_concept: {
     fallbackName: '热门概念共振', index: '市场策略 10', color: 'rose',
     tags: ['概念涨幅', '上涨家数占比', '个股成交额'],
-    source: 'AKShare · 东方财富概念板块实时行情与成份股',
-    url: 'https://akshare.akfamily.xyz/data/stock/stock.html',
+    source: '同花顺 / 东方财富概念板块实时行情与成份股',
+    url: 'https://q.10jqka.com.cn/gn/',
   },
 } satisfies Record<StrategyId, StrategyMeta>;
 

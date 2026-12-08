@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import math
 import random
+import re
 import time
+from datetime import date, timedelta
 from typing import Any
 
 import pandas as pd
 import requests
 
 from .config import MARKET, MarketSettings
+from .market_numbers import number_or_none
 
 
 API_PATH = "/api/qt/clist/get"
@@ -418,3 +421,105 @@ class EastmoneyClient:
             "fields": ",".join(CONSTITUENT_FIELD_MAP.values()),
         }
         return self._frame(self.fetch_pages("29", params), CONSTITUENT_FIELD_MAP)
+
+    def stock_history(self, symbol: str, start: date, end: date) -> list[dict[str, Any]]:
+        """Direct Eastmoney forward-adjusted stock history bypassing broken proxies."""
+        normalized = str(symbol or "").strip().zfill(6)
+        if not re.fullmatch(r"\d{6}", normalized):
+            raise ValueError("股票代码格式不正确")
+        secid = f"{'1' if normalized.startswith('6') else '0'}.{normalized}"
+        klines = self._history_rows(
+            "stock/kline/get",
+            {
+                "secid": secid,
+                "klt": "101",
+                "fqt": "1",
+                "fields1": "f1,f2,f3,f4,f5,f6",
+                "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
+                "beg": start.strftime("%Y%m%d"),
+                "end": end.strftime("%Y%m%d"),
+            },
+            "klines",
+        )
+        start_iso, end_iso = start.isoformat(), end.isoformat()
+        by_day: dict[str, dict[str, Any]] = {}
+        conflicts: set[str] = set()
+        for raw in klines:
+            fields = raw.split(",")
+            if len(fields) < 9:
+                continue
+            try:
+                day = date.fromisoformat(fields[0][:10]).isoformat()
+            except ValueError:
+                continue
+            if not start_iso <= day <= end_iso:
+                continue
+            opening = number_or_none(fields[1])
+            close = number_or_none(fields[2])
+            high = number_or_none(fields[3])
+            low = number_or_none(fields[4])
+            if None in (opening, close, high, low) or min(opening, close, high, low) <= 0:
+                continue
+            if high < max(opening, close) or low > min(opening, close):
+                continue
+            raw_vol = number_or_none(fields[5])
+            amount = number_or_none(fields[6])
+            turnover_rate = number_or_none(fields[10]) if len(fields) > 10 else None
+            bar = {
+                "date": day.replace("-", ""),
+                "open": opening,
+                "high": high,
+                "low": low,
+                "close": close,
+                "pctChg": number_or_none(fields[8]),
+                "vol": raw_vol * 100.0 if raw_vol is not None and raw_vol >= 0 else None,
+                "amount": amount if amount is not None and amount >= 0 else None,
+                "turnoverRate": turnover_rate if turnover_rate is not None and turnover_rate >= 0 else None,
+            }
+            if day in by_day and by_day[day] != bar:
+                conflicts.add(day)
+            by_day[day] = bar
+        return [by_day[day] for day in sorted(by_day) if day not in conflicts]
+
+    def dividend_yield(self, symbol: str, latest_close: float | None = None) -> float | None:
+        """Compute trailing 12-month cash dividend yield from Eastmoney DataCenter."""
+        normalized = str(symbol or "").strip().zfill(6)
+        close = number_or_none(latest_close)
+        if not re.fullmatch(r"\d{6}", normalized) or close is None or close <= 0:
+            return None
+        url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+        params = {
+            "sortColumns": "EX_DIVIDEND_DATE",
+            "sortTypes": "-1",
+            "pageSize": "5",
+            "pageNumber": "1",
+            "reportName": "RPT_SHAREBONUS_DET",
+            "columns": "SECURITY_CODE,EX_DIVIDEND_DATE,PRETAX_BONUS_RMB",
+            "filter": f'(SECURITY_CODE="{normalized}")',
+        }
+        routes = [False] + ([True] if requests.utils.get_environ_proxies(url) else [])
+        for trust_env in routes:
+            session = self._session(trust_env)
+            try:
+                response = session.get(url, params=params, timeout=(3.0, 6.0))
+                response.raise_for_status()
+                payload = response.json()
+                result = payload.get("result") if isinstance(payload, dict) else None
+                rows = result.get("data") if isinstance(result, dict) else None
+                if not isinstance(rows, list):
+                    return None
+                cutoff = (date.today() - timedelta(days=365)).isoformat()
+                total_per_share = 0.0
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    ex_date = str(row.get("EX_DIVIDEND_DATE") or "")[:10]
+                    bonus_per_10 = number_or_none(row.get("PRETAX_BONUS_RMB"))
+                    if ex_date >= cutoff and bonus_per_10 is not None and bonus_per_10 > 0:
+                        total_per_share += bonus_per_10 / 10.0
+                return round(total_per_share / close * 100.0, 2)
+            except (requests.RequestException, ValueError):
+                continue
+            finally:
+                session.close()
+        return None

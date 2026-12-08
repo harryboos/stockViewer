@@ -200,7 +200,7 @@ def _comparison(group: dict, row, result: dict, selected: dict, prices: dict,
         rank = 1 + sum(value > item["returnPct"] for value in values)
         group["_percentiles"].append(100 * (len(values) - rank) / max(1, len(values) - 1))
         group["_top20"].append(100.0 if rank <= max(1, math.ceil(len(values) * .2)) else 0.0)
-    leader_code = max(ranked, key=lambda code: (ranked[code]["returnPct"], code))
+    leader_code = min(ranked, key=lambda code: (-ranked[code]["returnPct"], code))
     leader_return = ranked[leader_code]["returnPct"]
     if any(item["returnPct"] >= leader_return for item in selected.values()):
         return

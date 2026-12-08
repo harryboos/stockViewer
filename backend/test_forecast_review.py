@@ -93,7 +93,7 @@ class ForecastReviewTests(unittest.TestCase):
         self.assertNotIn("重组蛋白", REVIEW_INSTRUCTION)
         self.assertNotIn("BK1063", REVIEW_INSTRUCTION)
         self.assertEqual(concept_forecast.MODEL, "deepseek-flash")
-        self.assertEqual(concept_forecast.PROMPT_VERSION, "forecast-v11-forward-edge-deepseek-flash-max")
+        self.assertEqual(concept_forecast.PROMPT_VERSION, "forecast-v12-structured-decision-deepseek-flash-max")
 
     def test_prompt_removes_rank_anchors_but_preserves_metrics_and_audit(self):
         evidence = forecast_evidence()

@@ -40,14 +40,21 @@ export function WatchlistView({
   const [group, setGroup] = useState('');
   const [sort, setSort] = useState('added');
   const [editing, setEditing] = useState<WatchlistStock | null>(null);
-  const groups = [...new Set(stocks.map(stock => stock.groupName || '未分组'))];
+  const groups = useMemo(() => [...new Set(stocks.map(stock => stock.groupName || '未分组'))], [stocks]);
+  const activeGroup = group && groups.includes(group) ? group : '';
   const filteredStocks = useMemo(
     () => stocks.filter((stock) => (
       `${stock.name}${stock.symbol}${stock.industry ?? ''}`.toLowerCase().includes(query.toLowerCase())
-      && (!group || (stock.groupName || '未分组') === group)
-    )).sort((a, b) => sort === 'change' ? (b.quote?.pctChg ?? -Infinity) - (a.quote?.pctChg ?? -Infinity)
-      : sort === 'name' ? a.name.localeCompare(b.name, 'zh-CN') : (b.addedAt || '').localeCompare(a.addedAt || '')),
-    [query, stocks, group, sort],
+      && (!activeGroup || (stock.groupName || '未分组') === activeGroup)
+    )).sort((a, b) => {
+      if (sort === 'change') {
+        const av = isFiniteNumber(a.quote?.pctChg) ? a.quote.pctChg : -Infinity;
+        const bv = isFiniteNumber(b.quote?.pctChg) ? b.quote.pctChg : -Infinity;
+        return av === bv ? 0 : bv - av;
+      }
+      return sort === 'name' ? a.name.localeCompare(b.name, 'zh-CN') : (b.addedAt || '').localeCompare(a.addedAt || '');
+    }),
+    [query, stocks, activeGroup, sort],
   );
   const { averageChange, upCount, downCount, flatCount, tradeDate } = summarizeWatchlist(stocks);
   const industryCount = new Set(stocks.map((stock) => stock.industry).filter(Boolean)).size;
@@ -95,7 +102,7 @@ export function WatchlistView({
           <div><h2>关注列表 <span className="list-count">{filteredStocks.length}</span></h2><p>点击股票查看详情 · 行情每 15 分钟缓存</p></div>
         </div>
         <div className="watch-toolbar">
-          <div className="research-filters"><select aria-label="自选分组" value={group} onChange={event => setGroup(event.target.value)}><option value="">全部分组</option>{groups.map(value => <option key={value}>{value}</option>)}</select><select aria-label="自选排序" value={sort} onChange={event => setSort(event.target.value)}><option value="added">按关注时间</option><option value="change">按涨跌幅</option><option value="name">按名称</option></select></div>
+          <div className="research-filters"><select aria-label="自选分组" value={activeGroup} onChange={event => setGroup(event.target.value)}><option value="">全部分组</option>{groups.map(value => <option key={value}>{value}</option>)}</select><select aria-label="自选排序" value={sort} onChange={event => setSort(event.target.value)}><option value="added">按关注时间</option><option value="change">按涨跌幅</option><option value="name">按名称</option></select></div>
           <label className="search-box">
             <span aria-hidden="true">⌕</span>
             <input value={query} onChange={(event) => onQueryChange(event.target.value)} aria-label="搜索自选股" placeholder="搜索代码或名称" />
@@ -139,7 +146,7 @@ export function WatchlistView({
           <span className="setup-count">{3 - missingAiCount}/3 AI 已配置</span>
         </aside>
       )}
-      <p className="data-note">实时行情优先使用东方财富备用线路，并保留 AKShare 与 BaoStock 降级；免费源不提供可用性承诺，请在交易前向券商核对。内容仅供研究，不构成投资建议。</p>
+      <p className="data-note">实时行情优先使用腾讯证券，并保留新浪财经、东方财富备用线路与 BaoStock 降级；免费源不提供可用性承诺，请在交易前向券商核对。内容仅供研究，不构成投资建议。</p>
     </section>
   );
 }

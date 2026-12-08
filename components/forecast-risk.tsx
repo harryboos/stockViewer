@@ -1,4 +1,5 @@
 import { shortTradeDate, tone, isFiniteNumber as finite, percentagePoints } from '@/lib/format';
+import { safeHttpUrl } from '@/lib/safe-url';
 import type { ForecastCandidateSelection, ForecastConcept, ForecastExcludedHistory, ForecastRelativeStrength, ForecastRiskContext, ForecastRiskPair } from '@/lib/forecast-types';
 
 const count = (value: number | null | undefined) => finite(value) && value >= 0 ? String(value) : '未知';
@@ -78,12 +79,6 @@ export function ForecastRelativeStrength({ data, name }: { data?: ForecastRelati
   </details>;
 }
 
-function safeNewsUrl(url: string) {
-  try {
-    const parsed = new URL(url);
-    return ['http:', 'https:'].includes(parsed.protocol) && !parsed.username && !parsed.password ? parsed : null;
-  } catch { return null; }
-}
 
 function RiskPair({ pair, names }: { pair: ForecastRiskPair; names: Map<string, string> }) {
   const correlation = pair.correlation20d;
@@ -92,7 +87,7 @@ function RiskPair({ pair, names }: { pair: ForecastRiskPair; names: Map<string, 
   const value = correlation.status === 'available' && finite(correlation.value) ? correlation.value.toFixed(2) : '未知';
   const hasStockSamples = overlap.leftSampleSize > 0 && overlap.rightSampleSize > 0;
   const hasNewsSamples = news.leftSourceCount > 0 && news.rightSourceCount > 0;
-  const links = news.urls.flatMap(url => { const parsed = safeNewsUrl(url); return parsed ? [{ url, host: parsed.hostname }] : []; });
+  const links = news.urls.flatMap(url => { const parsed = safeHttpUrl(url); return parsed ? [{ url: parsed.href, host: parsed.hostname }] : []; });
   return <details className="forecast-catalyst">
     <summary><strong>{names.get(pair.leftCode)} / {names.get(pair.rightCode)}</strong><span className="concept-ai-evidence data">相关性 {value}</span><span className="forecast-disclosure-mark" aria-hidden="true">+</span></summary>
     <div className="forecast-evidence-body"><dl className="forecast-technical">

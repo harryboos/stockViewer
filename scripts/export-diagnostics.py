@@ -54,6 +54,7 @@ SECRET_FIELDS = {
 # by the parent, written to metadata, or supplied in command-line arguments.
 CONTAINER_CODE = r'''
 import hashlib, json, os, pathlib, platform, re, shutil, sqlite3, sys, tempfile, time
+from urllib.parse import urlsplit
 mode = sys.argv[1]
 if mode == "backup":
     path = pathlib.Path(os.environ.get("STOCK_VIEWER_DB", "/app/data/stockviewer.sqlite3")).resolve()
@@ -79,7 +80,24 @@ if mode == "backup":
             shutil.copyfileobj(snapshot, sys.stdout.buffer)
 elif mode == "secrets":
     pattern = re.compile(r"(?:^|_)(?:API_KEY|ACCESS_KEY|TOKEN|SECRET|PASSWORD|PASSWD|COOKIE|CREDENTIALS?|PRIVATE_KEY)(?:_|$)", re.I)
-    print(json.dumps([value for key, value in os.environ.items() if value and pattern.search(key)]))
+    url_pattern = re.compile(r"(?:^|_)(?:PROXY|URL|URI|DSN)(?:_|$)", re.I)
+    found = []
+    for key, value in os.environ.items():
+        if not value:
+            continue
+        if pattern.search(key):
+            found.append(value)
+        elif url_pattern.search(key):
+            try:
+                parsed = urlsplit(value)
+            except ValueError:
+                continue
+            for part in (parsed.username, parsed.password):
+                if part:
+                    found.append(part)
+            if parsed.username or parsed.password:
+                found.append(value)
+    print(json.dumps(list(dict.fromkeys(found))))
 elif mode == "version":
     files = ["package.json", "package-lock.json", "backend/research_prompt.py",
              "backend/forecast_pipeline.py", "backend/concept_forecast.py",
@@ -125,7 +143,7 @@ class Redactor:
         value = re.sub(r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----", "[PRIVATE KEY REDACTED]", value, flags=re.S)
         value = re.sub(r'''(?im)\b(authorization|proxy-authorization|cookie|set-cookie)["']?\s*[:=][^\r\n]*''', r"\1: [REDACTED]", value)
         value = re.sub(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9+/_=.~:-]+", r"\1 [REDACTED]", value)
-        value = re.sub(r"(?i)(https?://)[^\s/@]+@", r"\1[REDACTED]@", value)
+        value = re.sub(r"""(?i)([a-z][a-z0-9+.-]*://)[^\s/"'<>\\,;)]+@""", r"\1[REDACTED]@", value)
         value = re.sub(r'''(?i)(\b(?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret|session[_-]?id|signature)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&}\]]+)''', r"\1[REDACTED]", value)
         value = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "[REDACTED]", value)
         value = re.sub(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", "[JWT REDACTED]", value)

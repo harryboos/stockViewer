@@ -140,7 +140,7 @@ def attach_risk_context(evidence: dict) -> dict:
 
 
 def collect_forecast_evidence(overview: dict, freshness_note: str | None, key: str | None) -> dict:
-    from .research_data import index_history
+    from .research_data import index_history, last_closed_day
     from .forecast_prices import FeedbackPriceClient
     deadline = time.monotonic() + DISCOVERY_BUDGET_SECONDS
     trade_date = overview["tradeDate"]
@@ -168,13 +168,32 @@ def collect_forecast_evidence(overview: dict, freshness_note: str | None, key: s
     requests = [code for code in ["sh000001", "sh000688", *requested]
                 if calendar_available and verified_history(cached.get(code, []), trade_date, calendar)[1]["status"] != "ready"]
     end = datetime.strptime(trade_date, "%Y%m%d").date()
+    is_intraday = end.isoformat() > last_closed_day(datetime.fromisoformat(cutoff))
     sessions = sorted({datetime.fromisoformat(day).date() for day in calendar
                        if datetime.fromisoformat(day).date() <= end}) if calendar_available else []
     # Recover the required technical window, without fetching older gaps which
     # cannot affect today's admission. The shared cache still returns older bars.
     start = (sessions[-MIN_HISTORY_SESSIONS] if sessions else end - timedelta(days=80)).isoformat()
 
+    def rank_history(data: list[dict]) -> tuple:
+        verified, coverage = verified_history(data, trade_date, calendar)
+        return coverage["status"] == "ready", *_history_quality(verified or data)
+
     def history(code):
+        # Intraday snapshots (before 15:10) cannot use closed-only index_history,
+        # which clamps end to yesterday and strips today's bars from benchmarks
+        # while causing every concept to double-fetch upstream.
+        if is_intraday:
+            try:
+                if code.startswith("sh"):
+                    value = FeedbackPriceClient().history(code, start, end.isoformat())
+                    rows = normalized_history(value.get("rows"), trade_date, value.get("source"), value.get("url"))
+                    return {"rows": rows, "errorKind": value.get("errorKind")}
+                rows = normalized_history(client.daily_history(code, trade_date), trade_date)
+                ready = verified_history(rows, trade_date, calendar)[1]["status"] == "ready"
+                return {"rows": rows, "errorKind": None if ready or rows else "unavailable"}
+            except Exception:
+                return {"rows": [], "errorKind": "unavailable"}
         # Reuse the same dated cache and provider recovery as historical feedback.
         try:
             value = index_history(code, start, end.isoformat())
@@ -188,8 +207,7 @@ def collect_forecast_evidence(overview: dict, freshness_note: str | None, key: s
             alternate = normalized_history(client.daily_history(code, trade_date), trade_date)
         except Exception:
             return {"rows": rows, "errorKind": value.get("errorKind") or "unavailable"}
-        best = max((rows, alternate), key=lambda data: (
-            verified_history(data, trade_date, calendar)[1]["status"] == "ready", _history_quality(data)))
+        best = max((rows, alternate), key=rank_history)
         ready = verified_history(best, trade_date, calendar)[1]["status"] == "ready"
         return {"rows": best, "errorKind": None if ready else
                 value.get("errorKind") or ("unavailable" if not alternate else None)}
@@ -198,8 +216,7 @@ def collect_forecast_evidence(overview: dict, freshness_note: str | None, key: s
     for code, result in fresh.items():
         rows = result["rows"]
         if rows:
-            cached[code] = max((cached.get(code, []), rows), key=lambda data: (
-                verified_history(data, trade_date, calendar)[1]["status"] == "ready", _history_quality(data)))
+            cached[code] = max((cached.get(code, []), rows), key=rank_history)
     checked = {code: verified_history(rows, trade_date, calendar) for code, rows in cached.items()}
     for row in boards:
         code = row["code"]

@@ -6,6 +6,8 @@ import logging
 from bisect import bisect_right
 from datetime import date, datetime, time, timedelta
 
+_parse_iso = datetime.fromisoformat
+
 from . import database
 from .concept_identity import single_provider
 from .report_storage import decode_result, encode_result
@@ -78,10 +80,19 @@ def _mean(values: list[float]) -> float | None:
     return round(sum(values) / len(values), 4) if values else None
 
 
+def china_now(value: datetime | None = None) -> datetime:
+    """Normalize an aware timestamp to China time; never guess naive timezones."""
+    if value is None:
+        return datetime.now(database.CHINA_TZ)
+    if value.tzinfo is None:
+        raise ValueError("as_of / now 必须包含时区信息")
+    return value.astimezone(database.CHINA_TZ)
+
+
 def audited_timestamp(value: str) -> datetime | None:
     """Legacy timestamps without a timezone cannot establish a safe observation window."""
     try:
-        parsed = datetime.fromisoformat(value)
+        parsed = _parse_iso(value)
         return parsed if parsed.tzinfo is not None else None
     except (TypeError, ValueError):
         return None
@@ -122,7 +133,7 @@ def history_payload(page: int = 1, page_size: int = 10, *, as_of: datetime | Non
                     include_evaluation: bool = True) -> dict:
     from .forecast_evaluation import evaluation_payload
     from .forecast_feedback import pending_outcome
-    now = as_of or datetime.now(database.CHINA_TZ)
+    now = china_now(as_of)
     refresh = refresh_status()
     # Only first daily reports contribute to statistics. Extra versions are read
     # only when they appear on this page; long stored price paths are not UI rows.
@@ -187,7 +198,7 @@ def history_payload(page: int = 1, page_size: int = 10, *, as_of: datetime | Non
 def feedback_context(as_of: datetime | None = None) -> dict:
     """Only completed outcomes known before this prediction enter its prompt."""
     from .forecast_comparison_feedback import missed_leader_cases
-    now = as_of or datetime.now(database.CHINA_TZ)
+    now = china_now(as_of)
     cohorts = {str(days): [] for days in HORIZONS}
     cases, reports = [], {}
     with database.connection() as db:
@@ -222,6 +233,7 @@ def feedback_context(as_of: datetime | None = None) -> dict:
 
 def tracking_is_current(item: dict, calendar: list[str], now: datetime) -> bool:
     """A completion timestamp does not prove the worker observed that day's close."""
+    now = china_now(now)
     closed = (now.date() if now.time() >= time(15, 10) else now.date() - timedelta(days=1)).isoformat()
     if (item.get("status") != "tracking" or item.get("dataStatus") != "ready"
             or not calendar or calendar[0] > closed or calendar[-1] < closed
@@ -243,8 +255,10 @@ def outcome_needs_update(item: dict | None, calendar: list[str], now: datetime) 
 
 
 def reports_to_refresh(limit: int = 12) -> list[dict]:
+    from .forecast_feedback import observation_window
     from .forecast_prices import CALENDAR_KEY
-    now = datetime.now(database.CHINA_TZ)
+    now = china_now(datetime.now(database.CHINA_TZ))
+    closed = (now.date() if now.time() >= time(15, 10) else now.date() - timedelta(days=1)).isoformat()
     try:
         raw = json.loads(database.get_meta(CALENDAR_KEY) or "{}")
         calendar = sorted({date.fromisoformat(day).isoformat() for day in raw.get("dates", [])})
@@ -256,11 +270,18 @@ def reports_to_refresh(limit: int = 12) -> list[dict]:
                  for row in db.execute("""SELECT report_id, concept_code, horizon_days,
                      json_remove(result_json, '$.path') AS result_json FROM forecast_feedback""")}
     result = []
-    today = database.china_date()
     for row in rows:
         report = _report(row)
-        if report["result"]["window"]["startDate"] > today:
+        start_date = report["result"]["window"]["startDate"]
+        if start_date > closed:
             continue
+        # When the cached exchange calendar already covers start..closed, skip
+        # reports whose first post-publication session has not closed yet (e.g.
+        # weekends/holidays) so they do not pin the front of the refresh queue.
+        if calendar and calendar[0] <= start_date and calendar[-1] >= closed:
+            window_outcome, sessions = observation_window(report, 30, calendar, now)
+            if not sessions and window_outcome.get("dataStatus") == "waiting_for_close":
+                continue
         if any(outcome_needs_update(saved.get((row["id"], concept["code"], days)), calendar, now)
                for concept in report["result"]["concepts"] for days in HORIZONS):
             result.append(report)

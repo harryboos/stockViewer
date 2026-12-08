@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from . import database
 from .forecast_history import (
-    BENCHMARKS, HORIZONS, REFRESH_KEY, audited_timestamp, outcome_needs_update, reports_to_refresh, refresh_status,
+    BENCHMARKS, HORIZONS, REFRESH_KEY, audited_timestamp, china_now, outcome_needs_update, reports_to_refresh, refresh_status,
 )
 from .forecast_prices import CalendarUnavailableError, FeedbackPriceClient
 from .research_pool import HISTORY_WAITING_KINDS, fetch_batch, history_result
@@ -28,6 +28,7 @@ def bounds(report: dict, days: int) -> tuple[date, date]:
 
 
 def pending_outcome(report: dict, days: int, now: datetime) -> dict:
+    now = china_now(now)
     start, target = bounds(report, days)
     mature = now >= datetime.combine(target, time(15, 10), database.CHINA_TZ)
     last_closed_day = now.date() if now.time() >= time(15, 10) else now.date() - timedelta(days=1)
@@ -47,6 +48,7 @@ def _return(start: float, end: float) -> float:
 
 def observation_window(report: dict, days: int, calendar: list[str], now: datetime) -> tuple[dict, list[str]]:
     """Share close/publication/calendar rules between predicted and comparison concepts."""
+    now = china_now(now)
     outcome = pending_outcome(report, days, now)
     start, target = bounds(report, days)
     last_closed_day = now.date() if now.time() >= time(15, 10) else now.date() - timedelta(days=1)
@@ -179,12 +181,15 @@ def refresh_feedback(token: str) -> None:
             if outcome_needs_update(saved.get((report["id"], concept["code"], days)), calendar, now))
             for report in reports for concept in report["result"]["concepts"]}
         required = {}
+        windows = {}
         for report in reports:
             start, end = bounds(report, 30)
             span = (start.isoformat(), min(end, now.date()).isoformat())
+            for days in HORIZONS:
+                windows[(report["id"], days)] = observation_window(report, days, calendar, now)
             for concept in report["result"]["concepts"]:
                 sessions = sorted({day for days in pending[report["id"], concept["code"]]
-                                   for day in observation_window(report, days, calendar, now)[1]})
+                                   for day in windows[(report["id"], days)][1]})
                 if not sessions:
                     continue
                 for code in [*BENCHMARKS, concept["code"]]:
@@ -208,10 +213,17 @@ def refresh_feedback(token: str) -> None:
                 if not days_to_update:
                     continue
                 request = history_request(concept["code"], *span, closed=closed)
-                if request not in attempted:
-                    waiting += len(days_to_update)
-                    continue
                 for days in days_to_update:
+                    window_outcome, sessions = windows[(report["id"], days)]
+                    if not sessions:
+                        if window_outcome.get("dataStatus") == "waiting_for_close":
+                            continue
+                        unavailable += 1
+                        results.append((concept["code"], days, window_outcome))
+                        continue
+                    if request not in attempted:
+                        waiting += 1
+                        continue
                     history = history_result(prices, request)
                     value = evaluate(report, days, history, indexes, calendar, now)
                     if history.get("errorKind") and value.get("returnPct") is None:

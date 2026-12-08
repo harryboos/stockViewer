@@ -76,13 +76,25 @@ def cached_history(code: str, start: str, end: str, calendar: tuple[str, ...] = 
                 value.pop(key, None)
         except (ValueError, TypeError, KeyError):
             continue
+        merged_index = None
         for index, choice in enumerate(choices):
             merged = join_histories(value, choice)  # Newest values keep precedence.
             if merged is not None:
                 choices[index] = merged
+                merged_index = index
                 break
-        else:
+        if merged_index is None:
             choices.append(value)
+        else:
+            # Coalesce any other segments that now overlap the expanded segment.
+            other = merged_index + 1
+            while other < len(choices):
+                combined = join_histories(choices[other], choices[merged_index])
+                if combined is not None:
+                    choices[merged_index] = combined
+                    choices.pop(other)
+                else:
+                    other += 1
     return max(choices, key=lambda value: (
         history_covers_window(value["rows"], start, end, calendar), value["rows"][-1]["date"],
         len(value["rows"]), value.get("cacheAsOf", "")), default=None)

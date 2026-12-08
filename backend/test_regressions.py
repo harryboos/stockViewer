@@ -68,7 +68,8 @@ class DataRegressionTests(unittest.TestCase):
     def test_catalog_failure_does_not_discard_successful_quotes(self) -> None:
         service = MarketDataService()
         rows = [{"tsCode": "600519.SH"}]
-        with (patch.object(service, "market_snapshot", return_value=rows),
+        with (patch.object(service, "_batch_realtime_quotes", return_value=({}, [])),
+              patch.object(service, "market_snapshot", return_value=rows),
               patch.object(service, "sync_catalog", side_effect=RuntimeError("catalog unavailable")),
               patch.object(service, "_baostock_latest_quote") as fallback,
               patch.object(database, "upsert_stock_basics"),
@@ -113,7 +114,9 @@ class DataRegressionTests(unittest.TestCase):
         self.assertEqual(factor["volumeRatio"], 1)
 
     def test_history_failure_falls_back_only_for_missing_symbols(self) -> None:
-        service = MarketDataService()
+        tencent = Mock()
+        tencent.stock_history.side_effect = RuntimeError("offline")
+        service = MarketDataService(tencent_client=tencent)
         history = [{"date": "20260904", "close": 10}]
         with (patch.object(service, "_baostock_session", return_value=nullcontext(Mock())),
               patch.object(service, "_query_baostock_history", side_effect=[history, []]),
@@ -123,13 +126,16 @@ class DataRegressionTests(unittest.TestCase):
         fallback.assert_called_once_with("000001", 420)
 
     def test_turnover_history_requires_both_exchanges_on_each_date(self) -> None:
-        service = MarketDataService()
+        tencent = Mock()
+        tencent.index_turnover_history.side_effect = RuntimeError("offline")
+        service = MarketDataService(tencent_client=tencent)
         akshare = Mock()
         akshare.stock_zh_index_daily_em.side_effect = [
             pd.DataFrame([{"date": "2026-09-04", "amount": 100}, {"date": "2026-09-07", "amount": 120}]),
             pd.DataFrame([{"date": "2026-09-04", "amount": 200}]),
         ]
-        with (patch.object(service, "_akshare", return_value=akshare),
+        with (patch.object(service, "_baostock_index_turnover_history", side_effect=RuntimeError("offline")),
+              patch.object(service, "_akshare", return_value=akshare),
               patch.object(service, "_cached_json_any", return_value=None),
               patch.object(database, "set_meta")):
             rows, error = service._index_turnover_history()

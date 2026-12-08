@@ -12,8 +12,9 @@ from statistics import median
 from typing import Any, Iterator
 
 from . import database
-from .config import MARKET, SECTOR_DATA_SOURCE
+from .config import MARKET, SECTOR_DATA_SOURCE, SPOT_DATA_SOURCE
 from .eastmoney import EastmoneyClient
+from .sina import SinaClient
 from .tencent import TencentClient
 from .market_numbers import number_or_none
 from .source_errors import BoardSourceError, source_failure_reason
@@ -77,13 +78,19 @@ class MarketDataService:
         self,
         eastmoney_client: EastmoneyClient | None = None,
         tencent_client: TencentClient | None = None,
+        sina_client: SinaClient | None = None,
         sector_source: str | None = None,
+        spot_source: str | None = None,
     ) -> None:
         self._eastmoney_client = eastmoney_client or EastmoneyClient()
         self._tencent_client = tencent_client or TencentClient()
+        self._sina_client = sina_client or SinaClient()
         self._sector_source = sector_source or SECTOR_DATA_SOURCE
         if self._sector_source not in {"eastmoney", "ths"}:
             raise ValueError("SECTOR_DATA_SOURCE 仅支持 ths 或 eastmoney")
+        self._spot_source = (spot_source or SPOT_DATA_SOURCE).strip().lower()
+        if self._spot_source not in {"tencent", "eastmoney"}:
+            raise ValueError("SPOT_DATA_SOURCE 仅支持 tencent 或 eastmoney")
         self._spot_lock = threading.RLock()
         self._sector_lock = threading.RLock()
         self._overview_lock = threading.RLock()
@@ -149,36 +156,68 @@ class MarketDataService:
     def _spot_frame(self) -> tuple[Any, str, str]:
         errors: list[str] = []
         eastmoney_cooling = self._eastmoney_cooling_down()
+
+        def try_tencent() -> tuple[Any, str, str]:
+            frame = self._tencent_client.spot_frame()
+            if frame.empty:
+                raise RuntimeError("腾讯证券没有返回有效行情")
+            return frame, "腾讯证券 · 沪深京 A 股", "腾讯独立行情线路（指数报价校准交易日期）"
+
+        def try_eastmoney_delay() -> tuple[Any, str, str]:
+            frame = self._eastmoney_client.spot_frame()
+            if frame.empty:
+                raise RuntimeError("东方财富没有返回有效行情")
+            self._eastmoney_spot_failed_at = None
+            return (
+                frame,
+                "AKShare 兼容 · 东方财富备用线路",
+                "push2delay 直连（自动绕过异常系统代理）",
+            )
+
+        def try_akshare_em() -> tuple[Any, str, str]:
+            frame = self._akshare().stock_zh_a_spot_em()
+            if frame.empty:
+                raise RuntimeError("AKShare 没有返回有效行情")
+            self._eastmoney_spot_failed_at = None
+            return frame, "AKShare · 东方财富", "AKShare 标准线路"
+
+        # Default to Tencent first: live probes show Eastmoney's 55-page
+        # clist pagination frequently drops connections (RemoteDisconnected),
+        # while Tencent returns all SH/SZ/STAR/BSE stocks with true PE-TTM.
+        if self._spot_source == "tencent":
+            try:
+                return try_tencent()
+            except Exception as error:
+                errors.append(f"腾讯证券：{error}")
+            if MARKET.eastmoney_delay_enabled and not eastmoney_cooling:
+                try:
+                    return try_eastmoney_delay()
+                except Exception as error:
+                    errors.append(f"备用线路：{error}")
+                    self._eastmoney_spot_failed_at = datetime.now(database.CHINA_TZ)
+            if not eastmoney_cooling:
+                try:
+                    return try_akshare_em()
+                except Exception as error:
+                    errors.append(f"AKShare：{error}")
+                    self._eastmoney_spot_failed_at = datetime.now(database.CHINA_TZ)
+            raise RuntimeError("；".join(errors) or "实时行情获取失败")
+
         if MARKET.eastmoney_delay_enabled and not eastmoney_cooling:
             try:
-                frame = self._eastmoney_client.spot_frame()
-                if frame.empty:
-                    raise RuntimeError("东方财富没有返回有效行情")
-                self._eastmoney_spot_failed_at = None
-                return (
-                    frame,
-                    "AKShare 兼容 · 东方财富备用线路",
-                    "push2delay 直连（自动绕过异常系统代理）",
-                )
+                return try_eastmoney_delay()
             except Exception as error:
                 errors.append(f"备用线路：{error}")
                 self._eastmoney_spot_failed_at = datetime.now(database.CHINA_TZ)
         # AKShare's *_em endpoint also uses Eastmoney. Try an independent
         # provider first so a provider/IP outage does not take down the page.
         try:
-            frame = self._tencent_client.spot_frame()
-            if frame.empty:
-                raise RuntimeError("腾讯证券没有返回有效行情")
-            return frame, "腾讯证券 · 沪深京 A 股", "腾讯独立行情线路（指数报价校准交易日期）"
+            return try_tencent()
         except Exception as error:
             errors.append(f"腾讯证券：{error}")
         if not eastmoney_cooling:
             try:
-                frame = self._akshare().stock_zh_a_spot_em()
-                if frame.empty:
-                    raise RuntimeError("AKShare 没有返回有效行情")
-                self._eastmoney_spot_failed_at = None
-                return frame, "AKShare · 东方财富", "AKShare 标准线路"
+                return try_akshare_em()
             except Exception as error:
                 errors.append(f"AKShare：{error}")
                 self._eastmoney_spot_failed_at = datetime.now(database.CHINA_TZ)
@@ -195,8 +234,15 @@ class MarketDataService:
             if len(symbol) != 6 or not symbol.isdigit() or not name or close is None or close <= 0:
                 continue
             quote_timestamp = number_or_none(row.get("行情时间"))
+            quote_datetime: datetime | None = None
             if quote_timestamp is not None and quote_timestamp >= 1_000_000_000:
-                quote_datetime = datetime.fromtimestamp(quote_timestamp, database.CHINA_TZ)
+                try:
+                    candidate = datetime.fromtimestamp(quote_timestamp, database.CHINA_TZ)
+                    if candidate <= datetime.now(database.CHINA_TZ) + timedelta(minutes=5):
+                        quote_datetime = candidate
+                except (ValueError, OverflowError, OSError):
+                    quote_datetime = None
+            if quote_datetime is not None:
                 trade_date = quote_datetime.strftime("%Y%m%d")
                 quote_time = quote_datetime.strftime("%H:%M")
             else:
@@ -284,7 +330,7 @@ class MarketDataService:
             try:
                 if (datetime.now(database.CHINA_TZ) - datetime.fromisoformat(last_sync)).total_seconds() < CATALOG_CACHE_SECONDS:
                     return 0
-            except ValueError:
+            except (ValueError, TypeError):
                 pass
         try:
             rows = self.market_snapshot(force=force)
@@ -373,6 +419,60 @@ class MarketDataService:
                 }
         return None
 
+    def enrich_quotes(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Fill OHLC and dividend yield for a small candidate batch in one fast request."""
+        if not rows:
+            return rows
+        needs_enrich = [
+            row["tsCode"]
+            for row in rows
+            if row.get("tsCode")
+            and len(str(row.get("tradeDate") or "")) == 8
+            and any(row.get(field) is None for field in ("open", "high", "low", "dividendYield"))
+        ]
+        if not needs_enrich:
+            return rows
+        try:
+            detailed = {item["tsCode"]: item for item in self._tencent_client.qt_quotes(needs_enrich)}
+        except Exception:
+            return rows
+        enriched: list[dict[str, Any]] = []
+        for row in rows:
+            quote = detailed.get(row.get("tsCode") or "")
+            if not quote or quote.get("tradeDate") != row.get("tradeDate"):
+                enriched.append(row)
+                continue
+            merged = dict(row)
+            for field in (
+                "open", "high", "low", "preClose", "turnoverRate",
+                "volumeRatio", "amplitude", "peTtm", "pb", "totalMv", "floatMv", "dividendYield",
+            ):
+                if merged.get(field) is None and quote.get(field) is not None:
+                    merged[field] = quote[field]
+            if quote.get("amount") is not None:
+                merged["amount"] = quote["amount"]
+            if quote.get("quoteTime") and not merged.get("quoteTime"):
+                merged["quoteTime"] = quote["quoteTime"]
+            enriched.append(merged)
+        return enriched
+
+    def _batch_realtime_quotes(self, ts_codes: list[str]) -> tuple[dict[str, dict[str, Any]], list[str]]:
+        collected: dict[str, dict[str, Any]] = {}
+        errors: list[str] = []
+        try:
+            for item in self._tencent_client.qt_quotes(ts_codes):
+                collected[item["tsCode"]] = item
+        except Exception as error:
+            errors.append(f"腾讯实时：{error}")
+        remaining = [code for code in ts_codes if code not in collected]
+        if remaining:
+            try:
+                for item in self._sina_client.batch_quotes(remaining):
+                    collected.setdefault(item["tsCode"], item)
+            except Exception as error:
+                errors.append(f"新浪实时：{error}")
+        return collected, errors
+
     def refresh_quotes(self, ts_codes: list[str], force: bool = False) -> dict[str, dict[str, Any]]:
         if not ts_codes:
             return {}
@@ -394,78 +494,138 @@ class MarketDataService:
             if fresh:
                 return cached
 
-        try:
-            snapshot = self.market_snapshot(force=force)
-            by_code = {row["tsCode"]: row for row in snapshot}
-            selected = [by_code[code] for code in ts_codes if code in by_code]
+        errors: list[str] = []
+        by_code, batch_errors = self._batch_realtime_quotes(ts_codes)
+        errors.extend(batch_errors)
+        used_snapshot = False
+        missing_codes = [code for code in ts_codes if code not in by_code]
+        if missing_codes:
+            try:
+                snapshot = self.market_snapshot(force=force)
+                snapshot_by_code = {row["tsCode"]: row for row in snapshot}
+                for code in missing_codes:
+                    if code in snapshot_by_code:
+                        by_code[code] = snapshot_by_code[code]
+                        used_snapshot = True
+            except Exception as snapshot_error:
+                errors.append(str(snapshot_error))
+
+        selected = [by_code[code] for code in ts_codes if code in by_code]
+        if selected:
             database.upsert_stock_basics(selected)
             database.upsert_quotes(selected)
-            # The complete snapshot is already available; catalog failures must
-            # not discard successfully fetched quotes or trigger a daily fallback.
+            if not used_snapshot:
+                source = str(selected[0].get("source") or "腾讯证券 · 实时行情")
+                transport = "腾讯批量实时直连（qt.gtimg.cn）" if source.startswith("腾讯") else "新浪批量实时直连（hq.sinajs.cn）"
+                database.set_meta("market_data_source", source)
+                database.set_meta("market_data_transport", transport)
+                database.set_meta("market_data_updated_at", database.now_iso())
+                database.set_meta("market_data_error", "")
+            # Quotes are already saved; catalog failures must not discard them
+            # or trigger a daily-bar fallback.
             try:
                 self.sync_catalog()
             except Exception:
                 pass
             return database.get_quotes(ts_codes)
-        except Exception as primary_error:
-            fallback: list[dict[str, Any]] = []
-            for code in ts_codes:
-                try:
-                    quote = self._baostock_latest_quote(code)
-                    if quote:
-                        fallback.append(quote)
-                except Exception:
-                    continue
-            if fallback:
-                database.upsert_quotes(fallback)
-                database.set_meta("market_data_source", "BaoStock（AKShare 降级）")
-                database.set_meta("market_data_transport", "BaoStock 日线降级")
-                database.set_meta("market_data_updated_at", database.now_iso())
-                database.set_meta("market_data_error", str(primary_error))
-                try:
-                    self.sync_catalog()
-                except Exception:
-                    pass
-                return database.get_quotes(ts_codes)
+
+        primary_error = RuntimeError("；".join(errors) or "实时行情获取失败")
+        fallback: list[dict[str, Any]] = []
+        for code in ts_codes:
+            try:
+                quote = self._baostock_latest_quote(code)
+                if quote:
+                    fallback.append(quote)
+            except Exception:
+                continue
+        if fallback:
+            database.upsert_quotes(fallback)
+            database.set_meta("market_data_source", "BaoStock（实时源降级）")
+            database.set_meta("market_data_transport", "BaoStock 日线降级")
+            database.set_meta("market_data_updated_at", database.now_iso())
             database.set_meta("market_data_error", str(primary_error))
-            if cached:
-                return cached
-            raise RuntimeError(f"免费行情源暂不可用：{primary_error}") from primary_error
+            try:
+                self.sync_catalog()
+            except Exception:
+                pass
+            return database.get_quotes(ts_codes)
+        database.set_meta("market_data_error", str(primary_error))
+        if cached:
+            return cached
+        raise RuntimeError(f"免费行情源暂不可用：{primary_error}") from primary_error
+
+    def _akshare_stock_history(self, symbol: str, start: date, end: date) -> list[dict[str, Any]]:
+        frame = self._akshare().stock_zh_a_hist(
+            symbol=symbol,
+            period="daily",
+            start_date=start.strftime("%Y%m%d"),
+            end_date=end.strftime("%Y%m%d"),
+            adjust="qfq",
+            timeout=20,
+        )
+        rows: list[dict[str, Any]] = []
+        for _, row in frame.iterrows():
+            close = number_or_none(row.get("收盘"))
+            if close is None or close <= 0:
+                continue
+            rows.append(
+                {
+                    "date": str(row.get("日期"))[:10].replace("-", ""),
+                    "open": number_or_none(row.get("开盘")),
+                    "high": number_or_none(row.get("最高")),
+                    "low": number_or_none(row.get("最低")),
+                    "close": close,
+                    "pctChg": number_or_none(row.get("涨跌幅")),
+                    "vol": volume_in_shares(row.get("成交量")),
+                    "amount": number_or_none(row.get("成交额")),
+                }
+            )
+        return sorted(rows, key=lambda item: item["date"])
 
     def history(self, symbol: str, days: int = 420) -> list[dict[str, Any]]:
         end = datetime.now(database.CHINA_TZ).date()
         start = end - timedelta(days=days)
+        clean_empty = False
+        last_error: Exception | None = None
+
+        # 1. Tencent QFQ kline (fast, dual-host, supports SH/SZ/ChiNext/STAR/BSE).
         try:
-            frame = self._akshare().stock_zh_a_hist(
-                symbol=symbol,
-                period="daily",
-                start_date=start.strftime("%Y%m%d"),
-                end_date=end.strftime("%Y%m%d"),
-                adjust="qfq",
-                timeout=20,
-            )
-            rows: list[dict[str, Any]] = []
-            for _, row in frame.iterrows():
-                close = number_or_none(row.get("收盘"))
-                if close is None:
-                    continue
-                rows.append(
-                    {
-                        "date": str(row.get("日期"))[:10].replace("-", ""),
-                        "open": number_or_none(row.get("开盘")),
-                        "high": number_or_none(row.get("最高")),
-                        "low": number_or_none(row.get("最低")),
-                        "close": close,
-                        "pctChg": number_or_none(row.get("涨跌幅")),
-                        "vol": volume_in_shares(row.get("成交量")),
-                        "amount": number_or_none(row.get("成交额")),
-                    }
-                )
+            rows = self._tencent_client.stock_history(symbol, start, end)
             if rows:
-                return sorted(rows, key=lambda item: item["date"])
-        except Exception:
-            pass
-        return self._baostock_history(symbol, start, end)
+                return rows
+            clean_empty = True
+        except Exception as error:
+            last_error = error
+
+        # 2. BaoStock independent TCP server (keeps silent-disconnect checks).
+        try:
+            rows = self._baostock_history(symbol, start, end)
+            if rows:
+                return rows
+            clean_empty = True
+        except Exception as error:
+            last_error = error
+
+        # 3. Eastmoney direct (proxy-bypassing) and AKShare fallback.
+        if not self._eastmoney_cooling_down():
+            try:
+                rows = self._eastmoney_client.stock_history(symbol, start, end)
+                if rows:
+                    return rows
+                clean_empty = True
+            except Exception as error:
+                last_error = error
+            try:
+                rows = self._akshare_stock_history(symbol, start, end)
+                if rows:
+                    return rows
+                clean_empty = True
+            except Exception as error:
+                last_error = error
+
+        if clean_empty:
+            return []
+        raise RuntimeError("个股日线来源暂不可用，尚未取得完整查询结果，请稍后重试") from last_error
 
     def _baostock_history(self, symbol: str, start: date, end: date) -> list[dict[str, Any]]:
         try:
@@ -516,25 +676,42 @@ class MarketDataService:
         return rows
 
     def history_batch(self, symbols: list[str], days: int = 420) -> dict[str, list[dict[str, Any]]]:
-        """Fetch strategy history with one BaoStock login for the complete candidate batch."""
+        """Fetch strategy history concurrently via Tencent, falling back to one BaoStock session."""
         end = datetime.now(database.CHINA_TZ).date()
         start = end - timedelta(days=days)
+        ordered = list(dict.fromkeys(symbols))
         histories: dict[str, list[dict[str, Any]]] = {}
-        if not symbols:
+        if not ordered:
             return histories
-        try:
-            with self._baostock_session() as bs:
-                for symbol in dict.fromkeys(symbols):
-                    try:
-                        histories[symbol] = self._query_baostock_history(bs, symbol, start, end)
-                    except Exception:
-                        histories[symbol] = []
-        except Exception:
-            pass
-        missing = [symbol for symbol in dict.fromkeys(symbols) if not histories.get(symbol)]
+
+        # 1. Fast concurrent Tencent QFQ history (supports SH/SZ/ChiNext/STAR/BSE).
+        with ThreadPoolExecutor(max_workers=min(6, len(ordered)), thread_name_prefix="tx-history") as executor:
+            futures = {executor.submit(self._tencent_client.stock_history, symbol, start, end): symbol for symbol in ordered}
+            for future in as_completed(futures):
+                symbol = futures[future]
+                try:
+                    histories[symbol] = future.result()
+                except Exception:
+                    histories[symbol] = []
+
+        # 2. Reuse one BaoStock session only for symbols missing from Tencent.
+        missing = [symbol for symbol in ordered if not histories.get(symbol)]
         if missing:
-            with ThreadPoolExecutor(max_workers=3) as executor:
-                futures = {executor.submit(self.history, symbol, days): symbol for symbol in missing}
+            try:
+                with self._baostock_session() as bs:
+                    for symbol in missing:
+                        try:
+                            histories[symbol] = self._query_baostock_history(bs, symbol, start, end)
+                        except Exception:
+                            histories[symbol] = []
+            except Exception:
+                pass
+
+        # 3. Final fallback for any symbols still missing (e.g., Eastmoney/AKShare).
+        still_missing = [symbol for symbol in ordered if not histories.get(symbol)]
+        if still_missing:
+            with ThreadPoolExecutor(max_workers=min(3, len(still_missing))) as executor:
+                futures = {executor.submit(self.history, symbol, days): symbol for symbol in still_missing}
                 for future in as_completed(futures):
                     try:
                         histories[futures[future]] = future.result()
@@ -542,15 +719,35 @@ class MarketDataService:
                         histories[futures[future]] = []
         return histories
 
-    def dividend_yield(self, symbol: str) -> float | None:
+    def dividend_yield(self, symbol: str, latest_close: float | None = None) -> float | None:
+        # 1. Tencent qt.gtimg.cn TTM dividend yield (cached per batch).
+        try:
+            value = self._tencent_client.dividend_yield(symbol)
+            if value is not None:
+                return value
+        except Exception:
+            pass
+        # 2. Eastmoney DataCenter RPT_SHAREBONUS_DET (proxy-bypassing).
+        if latest_close is not None:
+            try:
+                value = self._eastmoney_client.dividend_yield(symbol, latest_close)
+                if value is not None:
+                    return value
+            except Exception:
+                pass
+        # 3. Legacy AKShare indicator fallback if still available in the installed version.
         if (database.get_meta("market_data_source") or "").startswith("BaoStock"):
             return None
         try:
-            frame = self._akshare().stock_a_lg_indicator(symbol=symbol)
+            reader = getattr(self._akshare(), "stock_a_lg_indicator", None)
+            if reader is None:
+                return None
+            frame = reader(symbol=symbol)
             if frame.empty:
                 return None
             row = frame.iloc[-1]
-            return number_or_none(row.get("dv_ttm")) or number_or_none(row.get("dv_ratio"))
+            dv_ttm = number_or_none(row.get("dv_ttm"))
+            return dv_ttm if dv_ttm is not None else number_or_none(row.get("dv_ratio"))
         except Exception:
             return None
 
@@ -707,6 +904,155 @@ class MarketDataService:
             errors.append(f"AKShare：{error}")
         raise RuntimeError("；".join(errors) or f"概念 {code} 成份股获取失败")
 
+    def _extract_hot_concepts(self, frame: Any) -> list[dict[str, Any]]:
+        concepts: list[dict[str, Any]] = []
+        for _, row in frame.iterrows():
+            name = str(row.get("板块名称", "")).strip()
+            code = str(row.get("板块代码", "")).strip()
+            pct_chg = number_or_none(row.get("涨跌幅"))
+            up_count = number_or_none(row.get("上涨家数"))
+            down_count = number_or_none(row.get("下跌家数"))
+            if (
+                not name
+                or not code
+                or pct_chg is None
+                or pct_chg <= 0
+                or up_count is None
+                or down_count is None
+                or up_count <= down_count
+                or any(marker.upper() in name.upper() for marker in CONCEPT_EXCLUDED_MARKERS)
+            ):
+                continue
+            breadth = up_count / max(up_count + down_count, 1)
+            concepts.append(
+                {
+                    "name": name,
+                    "code": code,
+                    "pctChg": pct_chg,
+                    "upCount": int(up_count),
+                    "downCount": int(down_count),
+                    "breadth": breadth,
+                    "turnoverRate": number_or_none(row.get("换手率")),
+                    "leadingStock": str(row.get("领涨股票", "")).strip() or None,
+                }
+            )
+        concepts.sort(key=lambda item: (item["pctChg"], item["breadth"]), reverse=True)
+        return concepts[:MARKET.hot_concept_limit]
+
+    @staticmethod
+    def _frame_trade_date(frame: Any) -> str | None:
+        if "行情时间" not in frame:
+            return None
+        dates: list[str] = []
+        now = datetime.now(database.CHINA_TZ) + timedelta(minutes=5)
+        for value in frame["行情时间"]:
+            stamp = number_or_none(value)
+            if stamp is None or stamp < 1_000_000_000:
+                continue
+            try:
+                instant = datetime.fromtimestamp(stamp, database.CHINA_TZ)
+            except (ValueError, OverflowError, OSError):
+                continue
+            if instant <= now:
+                dates.append(instant.strftime("%Y%m%d"))
+        return max(dates) if dates else None
+
+    def _hot_concepts_from_eastmoney(self) -> dict[str, Any]:
+        frame, concept_source = self._concept_name_frame()
+        selected = self._extract_hot_concepts(frame)
+        for concept in selected:
+            constituent_frame = self._concept_cons_frame(concept["code"])
+            stocks: list[dict[str, Any]] = []
+            for _, stock in constituent_frame.iterrows():
+                symbol = str(stock.get("代码", "")).zfill(6)
+                name = str(stock.get("名称", "")).strip()
+                price = number_or_none(stock.get("最新价"))
+                pct_chg = number_or_none(stock.get("涨跌幅"))
+                amount = number_or_none(stock.get("成交额"))
+                if (
+                    len(symbol) != 6
+                    or not symbol.isdigit()
+                    or not name
+                    or "ST" in name.upper()
+                    or "退" in name
+                    or price is None
+                    or price <= 0
+                    or pct_chg is None
+                    or pct_chg < 0
+                    or pct_chg >= 11
+                    or amount is None
+                    or amount < 100_000_000
+                ):
+                    continue
+                stocks.append(
+                    {
+                        "symbol": symbol,
+                        "name": name,
+                        "price": price,
+                        "pctChg": pct_chg,
+                        "amount": amount,
+                        "turnoverRate": number_or_none(stock.get("换手率")),
+                    }
+                )
+            stocks.sort(key=lambda item: (item["amount"], item["pctChg"]), reverse=True)
+            concept["stocks"] = stocks[:30]
+        if not selected:
+            raise RuntimeError("东方财富概念板块没有返回符合强度与广度条件的数据")
+        return {
+            "tradeDate": self._frame_trade_date(frame) or self.latest_trade_date(),
+            "source": concept_source,
+            "concepts": selected,
+            "error": None,
+        }
+
+    def _hot_concepts_from_ths(self, force: bool = False) -> dict[str, Any]:
+        from .ths import ths_client
+        frame = ths_client.board_frame("concept", force=force)
+        trade_date = self._frame_trade_date(frame) or self.latest_trade_date()
+        selected = self._extract_hot_concepts(frame)
+        for concept in selected:
+            stocks: list[dict[str, Any]] = []
+            try:
+                members = ths_client.strong_stocks(concept["code"], trade_date)
+            except Exception:
+                members = []
+            for stock in members:
+                pct_chg = number_or_none(stock.get("pctChg"))
+                amount = number_or_none(stock.get("amount"))
+                price = number_or_none(stock.get("price"))
+                symbol = str(stock.get("code") or "").zfill(6)
+                name = str(stock.get("name") or "").strip()
+                if (
+                    len(symbol) != 6 or not symbol.isdigit() or not name
+                    or "ST" in name.upper() or "退" in name
+                    or price is None or price <= 0
+                    or pct_chg is None or pct_chg < 0 or pct_chg >= 11
+                    or amount is None or amount < 100_000_000
+                ):
+                    continue
+                stocks.append(
+                    {
+                        "symbol": symbol,
+                        "name": name,
+                        "price": price,
+                        "pctChg": pct_chg,
+                        "amount": amount,
+                        "turnoverRate": number_or_none(stock.get("turnoverRate")),
+                    }
+                )
+            stocks.sort(key=lambda item: (item["amount"], item["pctChg"]), reverse=True)
+            concept["stocks"] = stocks[:30]
+            if stocks and not concept.get("leadingStock"):
+                concept["leadingStock"] = stocks[0]["name"]
+        if not selected:
+            raise RuntimeError("同花顺概念样本没有返回符合强度与广度条件的数据")
+        return {
+            "tradeDate": trade_date,
+            "source": str(frame.attrs.get("source") or "同花顺公开概念行情"),
+            "concepts": selected,
+            "error": None,
+        }
+
     def hot_concept_snapshot(self, force: bool = False) -> dict[str, Any]:
         """Return today's strongest real-time concept boards and their liquid constituents.
 
@@ -723,101 +1069,31 @@ class MarketDataService:
             except json.JSONDecodeError:
                 pass
 
-        try:
-            frame, concept_source = self._concept_name_frame()
-            concepts: list[dict[str, Any]] = []
-            for _, row in frame.iterrows():
-                name = str(row.get("板块名称", "")).strip()
-                code = str(row.get("板块代码", "")).strip()
-                pct_chg = number_or_none(row.get("涨跌幅"))
-                up_count = number_or_none(row.get("上涨家数"))
-                down_count = number_or_none(row.get("下跌家数"))
-                if (
-                    not name
-                    or not code
-                    or pct_chg is None
-                    or pct_chg <= 0
-                    or up_count is None
-                    or down_count is None
-                    or up_count <= down_count
-                    or any(marker.upper() in name.upper() for marker in CONCEPT_EXCLUDED_MARKERS)
-                ):
-                    continue
-                breadth = up_count / max(up_count + down_count, 1)
-                concepts.append(
-                    {
-                        "name": name,
-                        "code": code,
-                        "pctChg": pct_chg,
-                        "upCount": int(up_count),
-                        "downCount": int(down_count),
-                        "breadth": breadth,
-                        "turnoverRate": number_or_none(row.get("换手率")),
-                        "leadingStock": str(row.get("领涨股票", "")).strip() or None,
-                    }
-                )
+        readers = (
+            [("同花顺", lambda: self._hot_concepts_from_ths(force)), ("东方财富", self._hot_concepts_from_eastmoney)]
+            if self._sector_source == "ths"
+            else [("东方财富", self._hot_concepts_from_eastmoney), ("同花顺", lambda: self._hot_concepts_from_ths(force))]
+        )
+        errors: list[str] = []
+        for label, reader in readers:
+            try:
+                result = reader()
+                database.set_meta(cache_key, json.dumps(result, ensure_ascii=False))
+                return result
+            except Exception as error:
+                errors.append(f"{label}：{error}")
 
-            concepts.sort(key=lambda item: (item["pctChg"], item["breadth"]), reverse=True)
-            selected = concepts[:MARKET.hot_concept_limit]
-            for concept in selected:
-                constituent_frame = self._concept_cons_frame(concept["code"])
-                stocks: list[dict[str, Any]] = []
-                for _, stock in constituent_frame.iterrows():
-                    symbol = str(stock.get("代码", "")).zfill(6)
-                    name = str(stock.get("名称", "")).strip()
-                    price = number_or_none(stock.get("最新价"))
-                    pct_chg = number_or_none(stock.get("涨跌幅"))
-                    amount = number_or_none(stock.get("成交额"))
-                    if (
-                        len(symbol) != 6
-                        or not symbol.isdigit()
-                        or not name
-                        or "ST" in name.upper()
-                        or "退" in name
-                        or price is None
-                        or price <= 0
-                        or pct_chg is None
-                        or pct_chg < 0
-                        or pct_chg >= 11
-                        or amount is None
-                        or amount < 100_000_000
-                    ):
-                        continue
-                    stocks.append(
-                        {
-                            "symbol": symbol,
-                            "name": name,
-                            "price": price,
-                            "pctChg": pct_chg,
-                            "amount": amount,
-                            "turnoverRate": number_or_none(stock.get("换手率")),
-                        }
-                    )
-                stocks.sort(key=lambda item: (item["amount"], item["pctChg"]), reverse=True)
-                concept["stocks"] = stocks[:30]
-
-            if not selected:
-                raise RuntimeError("概念板块没有返回符合强度与广度条件的数据")
-            result = {
-                "tradeDate": self.latest_trade_date(),
-                "source": concept_source,
-                "concepts": selected,
-                "error": None,
-            }
-            database.set_meta(cache_key, json.dumps(result, ensure_ascii=False))
-            return result
-        except Exception as error:
-            if cached:
-                try:
-                    return json.loads(cached)
-                except json.JSONDecodeError:
-                    pass
-            return {
-                "tradeDate": self.latest_trade_date(),
-                "source": "AKShare · 东方财富概念板块",
-                "concepts": [],
-                "error": str(error),
-            }
+        if cached:
+            try:
+                return json.loads(cached)
+            except json.JSONDecodeError:
+                pass
+        return {
+            "tradeDate": self.latest_trade_date(),
+            "source": "同花顺 / 东方财富概念板块",
+            "concepts": [],
+            "error": "；".join(errors) or "概念板块暂不可用",
+        }
 
     @staticmethod
     def _normalized_symbol(value: Any) -> str | None:
@@ -1336,8 +1612,9 @@ class MarketDataService:
                             f"东方财富 {east_error}；腾讯证券 {tencent_error}"
                         )
                         source = str(fallback[-1].get("source") or "最近成功缓存")
+                        cached_updated = east_at or tencent_at if source == "东方财富大盘资金流" else tencent_at or east_at
                         return fallback, warning, self._metric_status(
-                            "cached", source, tencent_at or east_at, "两个实时来源均不可用"
+                            "cached", source, cached_updated, "两个实时来源均不可用"
                         )
                     warning = f"资金流暂不可用：东方财富 {east_error}；腾讯证券 {tencent_error}"
                     return [], warning, self._metric_status(
@@ -1353,38 +1630,85 @@ class MarketDataService:
                 "东方财富资金流不可用，已使用腾讯证券当日缓存",
             )
 
+    def _baostock_index_turnover_history(self, start: date, end: date) -> list[dict[str, Any]]:
+        by_index: list[dict[str, float]] = []
+        with self._baostock_session() as bs:
+            for code in ("sh.000001", "sz.399106"):
+                result = bs.query_history_k_data_plus(
+                    code, "date,amount", start_date=start.isoformat(), end_date=end.isoformat(), frequency="d"
+                )
+                by_date: dict[str, float] = {}
+                while result.error_code == "0" and result.next():
+                    raw = dict(zip(["date", "amount"], result.get_row_data(), strict=False))
+                    trade_date = str(raw.get("date", "")).replace("-", "")[:8]
+                    amount = number_or_none(raw.get("amount"))
+                    if len(trade_date) == 8 and amount is not None and amount >= 0:
+                        by_date[trade_date] = amount
+                if result.error_code != "0":
+                    raise RuntimeError("BaoStock 指数成交额查询失败")
+                by_index.append(by_date)
+        common_dates = set(by_index[0]) & set(by_index[1])
+        if not common_dates:
+            raise RuntimeError("BaoStock 沪深指数没有返回有效量能历史")
+        return [{"date": key, "turnover": by_index[0][key] + by_index[1][key]} for key in sorted(common_dates)][-20:]
+
     def _index_turnover_history(self) -> tuple[list[dict[str, Any]], str | None]:
         cache_key = MARKET_TURNOVER_CACHE_KEY
         cached = self._cached_json_any((cache_key, *MARKET_TURNOVER_COMPAT_KEYS))
         today = datetime.now(database.CHINA_TZ).date()
         start = today - timedelta(days=45)
+        errors: list[str] = []
+
+        # 1. Tencent index kline (fast, proxy-bypassing, exact match with exchange totals).
         try:
-            if self._eastmoney_cooling_down():
-                raise RuntimeError("东方财富行情连接失败，暂缓重复请求")
-            by_index: list[dict[str, float]] = []
-            for symbol in ("sh000001", "sz399106"):
-                by_date: dict[str, float] = {}
-                frame = self._akshare().stock_zh_index_daily_em(
-                    symbol=symbol,
-                    start_date=start.strftime("%Y%m%d"),
-                    end_date=today.strftime("%Y%m%d"),
-                )
-                for _, row in frame.iterrows():
-                    trade_date = str(row.get("date", "")).replace("-", "")[:8]
-                    amount = number_or_none(row.get("amount"))
-                    if len(trade_date) == 8 and amount is not None and amount >= 0:
-                        by_date[trade_date] = amount
-                by_index.append(by_date)
-            common_dates = set(by_index[0]) & set(by_index[1])
-            if not common_dates:
-                raise RuntimeError("沪深指数没有返回量能历史")
-            result = [{"date": key, "turnover": sum(index[key] for index in by_index)} for key in sorted(common_dates)][-20:]
-            database.set_meta(cache_key, json.dumps(result, ensure_ascii=False))
-            return result, None
+            result = self._tencent_client.index_turnover_history(start, today)
+            if result:
+                database.set_meta(cache_key, json.dumps(result, ensure_ascii=False))
+                return result, None
         except Exception as error:
-            if isinstance(cached, list) and cached:
-                return cached[-20:], f"量能历史暂用最近成功缓存：{error}"
-            return [], f"量能历史暂不可用：{error}"
+            errors.append(f"腾讯：{error}")
+
+        # 2. BaoStock independent TCP server fallback.
+        try:
+            result = self._baostock_index_turnover_history(start, today)
+            if result:
+                database.set_meta(cache_key, json.dumps(result, ensure_ascii=False))
+                return result, None
+        except Exception as error:
+            errors.append(f"BaoStock：{error}")
+
+        # 3. Eastmoney AKShare fallback (skipped during Eastmoney cooldown).
+        if not self._eastmoney_cooling_down():
+            try:
+                by_index: list[dict[str, float]] = []
+                for symbol in ("sh000001", "sz399106"):
+                    by_date: dict[str, float] = {}
+                    frame = self._akshare().stock_zh_index_daily_em(
+                        symbol=symbol,
+                        start_date=start.strftime("%Y%m%d"),
+                        end_date=today.strftime("%Y%m%d"),
+                    )
+                    for _, row in frame.iterrows():
+                        trade_date = str(row.get("date", "")).replace("-", "")[:8]
+                        amount = number_or_none(row.get("amount"))
+                        if len(trade_date) == 8 and amount is not None and amount >= 0:
+                            by_date[trade_date] = amount
+                    by_index.append(by_date)
+                common_dates = set(by_index[0]) & set(by_index[1])
+                if not common_dates:
+                    raise RuntimeError("沪深指数没有返回量能历史")
+                result = [{"date": key, "turnover": sum(index[key] for index in by_index)} for key in sorted(common_dates)][-20:]
+                database.set_meta(cache_key, json.dumps(result, ensure_ascii=False))
+                return result, None
+            except Exception as error:
+                errors.append(f"东方财富：{error}")
+        else:
+            errors.append("东方财富行情连接失败，暂缓重复请求")
+
+        detail = "；".join(errors) or "量能历史暂不可用"
+        if isinstance(cached, list) and cached:
+            return cached[-20:], f"量能历史暂用最近成功缓存：{detail}"
+        return [], f"量能历史暂不可用：{detail}"
 
     @staticmethod
     def _market_comparison_time(trade_date: str, snapshot: list[dict[str, Any]]) -> str:
@@ -1675,8 +1999,10 @@ class MarketDataService:
                 "latestFlow": latest_flow,
                 "dataStatus": {
                     "quotes": self._metric_status(
-                        "fallback" if source.startswith("腾讯") else "live", source, database.now_iso(),
-                        "东方财富不可用，已切换腾讯独立行情" if source.startswith("腾讯") else None,
+                        "fallback" if self._is_fallback_source(source) else "live",
+                        source,
+                        database.now_iso(),
+                        self._fallback_quote_message(source),
                     ),
                     "turnoverComparison": comparison_status,
                     "fundFlow": flow_status,
@@ -1695,18 +2021,36 @@ class MarketDataService:
             cache_put("latest-market", result)
             return result
 
+    def _is_fallback_source(self, source: str) -> bool:
+        if not source or source == "等待首次获取":
+            return False
+        if self._spot_source == "tencent":
+            return not source.startswith("腾讯")
+        return source.startswith(("BaoStock", "腾讯", "新浪"))
+
+    def _fallback_quote_message(self, source: str) -> str | None:
+        if not self._is_fallback_source(source):
+            return None
+        if self._spot_source == "tencent":
+            return f"腾讯证券不可用，已自动切换备用行情（{source}）"
+        if source.startswith("腾讯"):
+            return "东方财富不可用，已切换腾讯独立行情"
+        return f"东方财富不可用，已自动切换备用行情（{source}）"
+
     def status(self) -> dict[str, Any]:
         source = database.get_meta("market_data_source") or "等待首次获取"
-        using_fallback = source.startswith(("BaoStock", "腾讯"))
+        using_fallback = self._is_fallback_source(source)
         error = database.get_meta("market_data_error") or None
         retry_at: str | None = None
         if self._spot_failed_at:
             candidate = self._spot_failed_at + timedelta(seconds=MARKET.primary_failure_backoff_seconds)
             if candidate > datetime.now(database.CHINA_TZ):
                 retry_at = candidate.isoformat(timespec="seconds")
+        primary = "腾讯证券（沪深京全市场）" if self._spot_source == "tencent" else "AKShare / 东方财富备用线路"
+        fallback = "新浪财经 / 东方财富备用线路 / BaoStock" if self._spot_source == "tencent" else "腾讯证券 / 新浪财经 / BaoStock"
         return {
-            "primary": "AKShare / 东方财富备用线路",
-            "fallback": "腾讯证券 / BaoStock",
+            "primary": primary,
+            "fallback": fallback,
             "source": source,
             "transport": database.get_meta("market_data_transport") or "等待首次获取",
             "updatedAt": database.get_meta("market_data_updated_at"),

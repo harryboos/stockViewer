@@ -5,7 +5,7 @@ import './digest.css';
 import './forecast.css';
 
 export const metadata: Metadata = {
-  metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL ?? 'http://localhost:3000'),
+  metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL?.trim() || 'http://localhost:3000'),
   title: '观星 A股｜自选股与策略选股',
   description: '专注 A 股的自选股、多策略、大盘量能与板块概念龙头观察台。',
   openGraph: {

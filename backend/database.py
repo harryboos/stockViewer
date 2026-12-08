@@ -412,6 +412,7 @@ def search_stocks(query: str, limit: int = 20) -> list[dict[str, Any]]:
 
 def add_watch_stock(ts_code: str) -> bool:
     with _write_lock, connection() as db:
+        db.execute("BEGIN IMMEDIATE")
         exists = db.execute("SELECT 1 FROM stock_basics WHERE ts_code = ?", (ts_code,)).fetchone()
         if not exists:
             raise ValueError("股票代码不存在，请先搜索后添加")

@@ -6,6 +6,7 @@ from bisect import bisect_left, bisect_right
 from typing import Any, Callable
 
 from .data_sources import market_data
+from .market_numbers import number_or_none
 
 
 FactorRow = dict[str, Any]
@@ -88,31 +89,41 @@ def build_factor_row(
     if len(history) < 60:
         return None
     bars = _recent_bars(spot, history)
-    closes = [float(row["close"]) for row in bars if row.get("close")]
-    if len(closes) < 60:
+    valid_bars: list[FactorRow] = []
+    closes: list[float] = []
+    for row in bars:
+        close = number_or_none(row.get("close"))
+        if close is not None and close > 0:
+            valid_bars.append(row)
+            closes.append(close)
+    if not bars or not valid_bars or valid_bars[-1] is not bars[-1] or len(closes) < 60:
         return None
+    bars = valid_bars
     latest = closes[-1]
 
     def momentum(sessions: int) -> float | None:
         if len(closes) <= sessions:
             return None
         base = closes[-sessions - 1]
-        return (latest / base - 1) * 100 if base else None
+        return (latest / base - 1) * 100 if base > 0 else None
 
-    changes = [float(row["pctChg"]) for row in bars[-120:] if row.get("pctChg") is not None]
-    amounts = [float(row["amount"]) for row in bars[-20:] if row.get("amount") is not None]
-    volumes = [float(row["vol"]) for row in bars[-20:] if row.get("vol") is not None]
-    previous_amount = float(bars[-2]["amount"]) if len(bars) >= 2 and bars[-2].get("amount") is not None else None
+    changes = [value for row in bars[-120:] if (value := number_or_none(row.get("pctChg"))) is not None]
+    amounts = [value for row in bars[-20:] if (value := number_or_none(row.get("amount"))) is not None and value >= 0]
+    volumes = [value for row in bars[-20:] if (value := number_or_none(row.get("vol"))) is not None and value >= 0]
+    previous_amount = number_or_none(bars[-2].get("amount")) if len(bars) >= 2 else None
+    if previous_amount is not None and previous_amount < 0:
+        previous_amount = None
     average_amount_20 = statistics.fmean(amounts) if len(amounts) == 20 else None
-    previous_volumes = [float(row["vol"]) for row in bars[-6:-1] if row.get("vol") is not None]
-    volume_ratio = spot.get("volumeRatio")
+    previous_volumes = [value for row in bars[-6:-1] if (value := number_or_none(row.get("vol"))) is not None and value >= 0]
+    volume_ratio = number_or_none(spot.get("volumeRatio"))
     volume_ratio_mode = "盘中量比"
-    if volume_ratio is None and bars[-1].get("vol") is not None and len(previous_volumes) == 5:
+    latest_vol = number_or_none(bars[-1].get("vol"))
+    if volume_ratio is None and latest_vol is not None and latest_vol >= 0 and len(previous_volumes) == 5:
         average_volume_5 = statistics.fmean(previous_volumes)
-        volume_ratio = float(bars[-1]["vol"]) / average_volume_5 if average_volume_5 > 0 else None
+        volume_ratio = latest_vol / average_volume_5 if average_volume_5 > 0 else None
         volume_ratio_mode = "日线估算量比"
-    today_pct_chg = bars[-1].get("pctChg")
-    if today_pct_chg is None and len(closes) >= 2 and closes[-2]:
+    today_pct_chg = number_or_none(bars[-1].get("pctChg"))
+    if today_pct_chg is None and len(closes) >= 2 and closes[-2] > 0:
         today_pct_chg = (closes[-1] / closes[-2] - 1) * 100
     volatility = statistics.stdev(changes) if len(changes) > 1 else None
     ma5 = statistics.fmean(closes[-5:])
@@ -176,7 +187,11 @@ def build_factor_row(
             else bars[-1].get("pb") if bars[-1].get("pb") and bars[-1]["pb"] > 0
             else None
         ),
-        "dividendYield": market_data.dividend_yield(spot["symbol"]),
+        "dividendYield": (
+            spot.get("dividendYield")
+            if spot.get("dividendYield") is not None
+            else market_data.dividend_yield(spot["symbol"], latest)
+        ),
         "totalMv": spot.get("totalMv"),
     }
 

@@ -892,3 +892,106 @@ test('history distinguishes missing data from waiting for the first close', asyn
   assert.ok(waiting.includes('观察期从 2026-09-15 开始'));
   assert.ok(!waiting.includes('行情核对未完成'));
 });
+
+test('proxy blocks same-site sibling requests and restricts DAILY_RUN_SECRET injection to verified same-origin callers', async (t) => {
+  const previous = process.env.DAILY_RUN_SECRET;
+  process.env.DAILY_RUN_SECRET = 'top-secret-run-key';
+  t.after(() => {
+    if (previous === undefined) delete process.env.DAILY_RUN_SECRET;
+    else process.env.DAILY_RUN_SECRET = previous;
+  });
+  const seenSecrets = [];
+  const fetch = t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    seenSecrets.push(options.headers.get('x-daily-run-secret'));
+    return new Response('{"ok":true}');
+  });
+
+  // Sibling subdomain (same-site) must be rejected with 403.
+  const sibling = await backend.forwardToBackend(new NextRequest('http://stock.example/api/strategies/ai', {
+    method: 'POST', headers: { 'sec-fetch-site': 'same-site' },
+  }), '/api/strategies/ai', { useServerDailySecret: true });
+  assert.equal(sibling.status, 403);
+  assert.equal(fetch.mock.callCount(), 0);
+
+  // Non-browser caller without origin/sec-fetch-site must NOT receive server secret automatically.
+  await backend.forwardToBackend(new NextRequest('http://localhost:3000/api/strategies/ai', {
+    method: 'POST',
+  }), '/api/strategies/ai', { useServerDailySecret: true });
+  assert.equal(seenSecrets.at(-1), null);
+
+  // Caller supplying explicit secret header must NOT have it overwritten by server secret.
+  await backend.forwardToBackend(new NextRequest('http://localhost:3000/api/strategies/ai', {
+    method: 'POST', headers: { origin: 'http://localhost:3000', 'x-daily-run-secret': 'wrong' },
+  }), '/api/strategies/ai', { useServerDailySecret: true });
+  assert.equal(seenSecrets.at(-1), 'wrong');
+
+  // Verified same-origin browser behind HTTPS termination receives server secret.
+  await backend.forwardToBackend(new NextRequest('http://stock.example/api/strategies/ai', {
+    method: 'POST', headers: { origin: 'https://stock.example', 'sec-fetch-site': 'same-origin' },
+  }), '/api/strategies/ai', { useServerDailySecret: true });
+  assert.equal(seenSecrets.at(-1), 'top-secret-run-key');
+});
+
+test('proxy formats FastAPI 422 validation error arrays without [object Object]', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({
+    detail: [
+      { type: 'string_too_long', loc: ['body', 'note'], msg: 'String should have at most 4000 characters' },
+      { type: 'string_pattern_mismatch', loc: ['body', 'tsCode'], msg: 'String should match pattern' },
+    ],
+  }), { status: 422 }));
+  const response = await backend.forwardToBackend(new NextRequest('http://localhost:3000/api/watchlist', {
+    method: 'PATCH', headers: { origin: 'http://localhost:3000' },
+  }), '/api/watchlist');
+  assert.equal(response.status, 422);
+  const body = await response.json();
+  assert.ok(!body.error.includes('[object Object]'));
+  assert.ok(body.error.includes('at most 4000 characters'));
+  assert.ok(body.error.includes('should match pattern'));
+});
+
+test('sector view surfaces cached fallback and partial refresh failures prominently', async () => {
+  const { SectorConceptView } = await server.ssrLoadModule('/components/sector-concept-view.tsx');
+  const board = { kind: 'concept', code: 'THS:886042', name: '同花顺概念', pctChg: 2, amount: 100_000_000,
+    breadth: 80, upCount: 8, downCount: 2, mainNetInflow: null, previousAmount: null, amountDelta: null, leaders: [] };
+  const html = renderToStaticMarkup(createElement(SectorConceptView, {
+    today: '2026-10-01', loading: false, onRefresh() {}, data: {
+      tradeDate: '20260930', updatedAt: '2026-10-01T10:00:00+08:00', source: '同花顺公开板块行情',
+      sourceProvider: 'ths', usingCachedSnapshot: true, refreshStatus: 'failed',
+      refreshError: '同花顺概念样本暂未取得有效行情；已保留同花顺最近成功快照',
+      summary: { industryCount: 0, conceptCount: 1, risingIndustryCount: 0, risingConceptCount: 1, topBoard: board, topFundBoard: null },
+      industryBoards: [], conceptBoards: [board], turnoverBoards: [board], warnings: [],
+    },
+  }));
+  assert.ok(html.includes('role="status"'));
+  assert.ok(html.includes('板块实时刷新失败'));
+  assert.ok(html.includes('已保留同花顺最近成功快照'));
+});
+
+test('link rendering components drop javascript and credential URLs safely', async () => {
+  const { SourceLinks } = await server.ssrLoadModule('/components/source-links.tsx');
+  const { ComparisonResult } = await server.ssrLoadModule('/components/research-panels.tsx');
+  const { HistoryReportTable } = await server.ssrLoadModule('/components/forecast-history.tsx');
+  const sourceHtml = renderToStaticMarkup(createElement(SourceLinks, { sources: [
+    { id: 's1', title: '恶意链接', kind: 'news', source: '源', url: 'javascript:alert(1)', excerpt: 'x', publishedAt: '2026-09-11T10:00:00+08:00' },
+    { id: 's2', title: '含凭据链接', kind: 'news', source: '源', url: 'https://user:pass@example.org/a', excerpt: 'x', publishedAt: '2026-09-11T10:00:00+08:00' },
+  ] }));
+  assert.ok(sourceHtml.includes('恶意链接'));
+  assert.ok(!sourceHtml.includes('<a '));
+  assert.ok(!sourceHtml.includes('javascript:'));
+  const compHtml = renderToStaticMarkup(createElement(ComparisonResult, { data: {
+    reportId: 1, days: 15, status: 'completed', strongest: { code: 'BK1', name: '概念', returnPct: 5, entryPrice: 10, exitPrice: 10.5, url: 'javascript:alert(1)' },
+    leaders: [{ code: 'BK1', name: '概念', returnPct: 5, entryPrice: 10, exitPrice: 10.5, url: 'javascript:alert(1)' }],
+    selected: [], coveredCount: 1, totalCount: 1, fullCoverage: true, selectedCount: 0,
+    entryDate: '2026-09-14', exitDate: '2026-09-24', averageSelectedReturn: null, scope: '范围', universeAsOf: null,
+  } }));
+  assert.ok(!compHtml.includes('javascript:'));
+  const tableHtml = renderToStaticMarkup(createElement(HistoryReportTable, {
+    days: '15', entry: { runDate: '2026-09-12', concepts: [{ code: 'BK1', name: '概念', outcomes: { '15': {
+      status: 'completed', targetDate: '2026-09-27', note: 'ok', returnPct: 5, entryDate: '2026-09-14', exitDate: '2026-09-24',
+      entryPrice: 10, exitPrice: 10.5, maxDrawdownPct: 0, maxRisePct: 5, maxFallPct: 0, url: 'data:text/html,evil',
+      benchmarks: { sh000001: { returnPct: 1, excessPct: 4, entryPrice: 3000, exitPrice: 3030, url: 'javascript:alert(2)' } },
+    } } }] },
+  }));
+  assert.ok(!tableHtml.includes('data:text/html'));
+  assert.ok(!tableHtml.includes('javascript:'));
+});

@@ -157,7 +157,7 @@ async def read_stream(response: httpx.Response, progress: Callable[[str], Awaita
         if line.startswith("data:"):
             text = line[5:].lstrip(" ")
             event.append(text)
-            event_size += len(text)
+            event_size += len(text) + 1
             if event_size > MAX_EVENT_CHARS:
                 raise RequestFailure(f"{label} 响应片段超出安全长度")
         elif line == "" and event:
@@ -169,16 +169,23 @@ async def read_stream(response: httpx.Response, progress: Callable[[str], Awaita
                 chunk = json.loads(text)
                 if not isinstance(chunk, dict):
                     raise ValueError("invalid chunk")
-                if "error" in chunk:
+                if chunk.get("error") is not None:
                     failure = response_failure(response, chunk, provider)
                     failure.retryable = False  # A 200 stream has already been accepted.
                     raise failure
-                for choice in chunk.get("choices", []):
+                choices = chunk.get("choices")
+                if choices is None:
+                    choices = []
+                if not isinstance(choices, list):
+                    raise ValueError("invalid choices")
+                for choice in choices:
                     if choice.get("index", 0) != 0:
                         continue
                     delta = choice.get("delta") or {}
                     content = delta.get("content")
-                    if begin_generation and (content or delta.get("reasoning_content") or choice.get("finish_reason") is not None):
+                    finish = choice.get("finish_reason")
+                    has_finish = finish not in (None, "")
+                    if begin_generation and (content or delta.get("reasoning_content") or has_finish):
                         begin_generation()
                         begin_generation = None
                     # Reasoning chunks keep the connection active; never retain or log them.
@@ -194,8 +201,7 @@ async def read_stream(response: httpx.Response, progress: Callable[[str], Awaita
                             raise RequestFailure(f"{label} 响应超出安全长度，本次未生成预测")
                         if content:
                             parts.append(content)
-                    finish = choice.get("finish_reason")
-                    if finish is not None:
+                    if has_finish:
                         check_finish(finish, provider)
                         return {"choices": [{"message": {"content": "".join(parts)}, "finish_reason": finish}]}
             except (ValueError, TypeError, AttributeError) as error:
@@ -241,8 +247,8 @@ async def post_research(url: str, headers: dict[str, str], payload: dict[str, An
                             if response.status_code >= 400:
                                 try:
                                     body = await read_json(response, provider)
-                                except RequestFailure:
-                                    body = None  # Gateways may send an HTML 502/503 response.
+                                except (RequestFailure, httpx.HTTPError):
+                                    body = None  # Gateways may send HTML or drop the body on 429/502/503.
                                 raise response_failure(response, body, provider)
                             accepted_response = True
                             if "text/event-stream" in response.headers.get("content-type", "").lower():
@@ -259,7 +265,7 @@ async def post_research(url: str, headers: dict[str, str], payload: dict[str, An
                             begin_generation()
                             await progress(f"{label} 已接入，等待分析输出")
                             body = await read_json(response, provider)
-                            if isinstance(body, dict) and "error" in body:
+                            if isinstance(body, dict) and body.get("error") is not None:
                                 raise response_failure(response, body, provider)
                             try:
                                 choice = body["choices"][0]

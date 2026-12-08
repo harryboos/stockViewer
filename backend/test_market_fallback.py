@@ -93,7 +93,7 @@ class MarketFallbackTests(unittest.TestCase):
         eastmoney, tencent = Mock(), Mock()
         eastmoney.spot_frame.side_effect = RuntimeError("RemoteDisconnected")
         tencent.spot_frame.return_value = pd.DataFrame([{"代码": "600000", "最新价": 10}])
-        service = MarketDataService(eastmoney, tencent)
+        service = MarketDataService(eastmoney, tencent, spot_source="eastmoney")
         with patch.object(service, "_akshare") as akshare:
             self.assertIn("腾讯", service._spot_frame()[1])
             self.assertIn("腾讯", service._spot_frame()[1])
@@ -149,7 +149,7 @@ class MarketFallbackTests(unittest.TestCase):
                 service.market_overview()
 
     def test_recovery_replaces_stale_snapshot_and_clears_error(self):
-        service = MarketDataService()
+        service = MarketDataService(spot_source="eastmoney")
         service._overview_cache = {**self.cached(), "stale": True}
         rows = [{"symbol": "600001", "name": "样本", "exchange": "SSE", "tradeDate": "20260922",
                  "pctChg": 2, "amount": 1000, "source": "腾讯证券"}]
@@ -172,9 +172,11 @@ class MarketFallbackTests(unittest.TestCase):
         eastmoney, tencent = EastmoneyClient(), Mock()
         service = MarketDataService(eastmoney, tencent)
         service._eastmoney_spot_failed_at = datetime.now(database.CHINA_TZ)
+        tencent.index_turnover_history.side_effect = RuntimeError("offline")
         tencent.index_intraday_turnover_pair.return_value = {"date": "20260921", "currentTurnover": 100}
         tencent.market_fund_flow_snapshot.return_value = {"date": "20260921", "mainNetInflow": 10}
         with (patch.object(service, "_akshare") as akshare,
+              patch.object(service, "_baostock_index_turnover_history", side_effect=RuntimeError("offline")),
               patch.object(eastmoney, "index_intraday_turnover_points") as intraday,
               patch.object(eastmoney, "market_fund_flow_frame") as flow,
               patch.object(database, "get_meta", return_value=None), patch.object(database, "set_meta")):

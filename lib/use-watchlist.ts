@@ -7,7 +7,11 @@ import type { DataSourceStatus, StockBasic, WatchlistResponse, WatchlistStock } 
 
 export type WatchNote = { tsCode: string; groupName: string; reason: string; note: string };
 
-export function useWatchlist(onSource: (source: DataSourceStatus) => void, onError: (message: string) => void, notify: (message: string) => void) {
+export function useWatchlist(
+  onSource: (source: DataSourceStatus, hasQuotes: boolean) => void,
+  onError: (message: string) => void,
+  notify: (message: string) => void,
+) {
   const [stocks, setStocks] = useState<WatchlistStock[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -15,7 +19,7 @@ export function useWatchlist(onSource: (source: DataSourceStatus) => void, onErr
   const mutation = useRef(false);
   const apply = useCallback((data: WatchlistResponse) => {
     setStocks(data.stocks);
-    onSource(data.dataSource);
+    onSource(data.dataSource, data.stocks.some(stock => stock.quote !== null) || Boolean(data.dataSource.updatedAt));
   }, [onSource]);
 
   useEffect(() => {

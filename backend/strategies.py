@@ -39,18 +39,38 @@ def _candidate_rows(force: bool = False) -> list[dict[str, Any]]:
     ]
     liquid = sorted(eligible, key=lambda row: float(row.get("amount") or 0), reverse=True)[:STRATEGY.sample_size]
     by_code = {row["tsCode"]: row for row in snapshot}
+    eligible_codes = {row["tsCode"] for row in eligible}
+    limit = STRATEGY.sample_size + 6
     selected: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for code in database.list_watch_codes() + CORE_CANDIDATES:
+
+    def add_row(row: dict[str, Any] | None) -> bool:
+        if not row or row["tsCode"] in seen or len(selected) >= limit:
+            return False
+        selected.append(row)
+        seen.add(row["tsCode"])
+        return True
+
+    # Cap non-liquid watchlist additions to the +6 headroom so a large watchlist
+    # cannot evict liquid market leaders from the strategy candidate pool.
+    liquid_codes = {row["tsCode"] for row in liquid}
+    extra_watch_budget = 6 if liquid else limit
+    for code in database.list_watch_codes():
         row = by_code.get(code)
-        if row and code not in seen:
-            selected.append(row)
-            seen.add(code)
+        if not row or code in seen:
+            continue
+        if eligible_codes and code not in eligible_codes:
+            continue
+        if code not in liquid_codes:
+            if extra_watch_budget <= 0:
+                continue
+            extra_watch_budget -= 1
+        add_row(row)
     for row in liquid:
-        if row["tsCode"] not in seen:
-            selected.append(row)
-            seen.add(row["tsCode"])
-    return selected[: STRATEGY.sample_size + 6]
+        add_row(row)
+    for code in CORE_CANDIDATES:
+        add_row(by_code.get(code))
+    return market_data.enrich_quotes(selected[:limit])
 
 
 def candidate_snapshot(force: bool = False) -> list[dict[str, Any]]:
@@ -383,5 +403,7 @@ def _calculate_public_strategies(force: bool) -> dict[str, Any]:
         },
         _hot_concept_strategy(concept_snapshot, run_date, trade_date),
     ]
-    database.save_strategy_run(cache_key, trade_date, strategies, "AKShare + BaoStock + 东方财富概念板块")
+    market_source = str(candidates[0].get("source") or "腾讯证券") if candidates else "腾讯证券"
+    concept_source = str(concept_snapshot.get("source") or "概念板块")
+    database.save_strategy_run(cache_key, trade_date, strategies, f"{market_source} + BaoStock + {concept_source}")
     return {"status": "succeeded", "strategies": strategies}

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from concurrent.futures import ThreadPoolExecutor, wait
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from . import database
 from .config import MARKET
@@ -48,7 +48,7 @@ def sector_overview(service, force: bool = False) -> dict:
                         instant = datetime.fromtimestamp(stamp, database.CHINA_TZ)
                     except (ValueError, OverflowError, OSError):
                         continue
-                    if 2000 <= instant.year and instant <= datetime.now(database.CHINA_TZ):
+                    if 2000 <= instant.year and instant <= datetime.now(database.CHINA_TZ) + timedelta(minutes=5):
                         quoted.append((index, instant))
                 if not quoted:
                     raise RuntimeError("返回无有效报价日期的数据")

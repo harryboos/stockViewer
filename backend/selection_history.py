@@ -25,23 +25,30 @@ def recent_entries(limit: int = 5) -> list[dict]:
             for row in reports]
 
 
-def selection_outcome(report: dict, sessions: int, rows: list, indexes: dict,
-                      calendar: list[str], now: datetime) -> dict:
-    empty = {"status": "pending", "returnPct": None, "maxDrawdownPct": None, "benchmarks": {},
-             "entryDate": None, "exitDate": None, "note": "等待发布后交易日行情", "horizonSessions": sessions}
-    published = audited_timestamp(report["published_at"])
+def _selection_sessions(report: dict, sessions: int, calendar: list[str]) -> tuple[list[str] | None, str | None]:
+    published = audited_timestamp(report.get("published_at"))
     if published is None:
-        return {**empty, "status": "missing_data", "note": "历史发布时间无效或缺少时区，无法可靠计算"}
+        return None, "历史发布时间无效或缺少时区，无法可靠计算"
     published = published.astimezone(database.CHINA_TZ)
     day = published.date().isoformat()
+    if not calendar or calendar[0] > day:
+        return None, "交易日历未覆盖发布时间，无法核定首个交易日"
     offset = bisect_left(calendar, day)
     if offset < len(calendar) and calendar[offset] == day and published.time() >= time(9, 30):
         offset += 1
     eligible = calendar[offset:offset + sessions]
     if len(eligible) < sessions:
-        return {**empty, "status": "missing_data", "note": "交易日历覆盖不足，无法核定观察窗口"}
-    if calendar[0] > published.date().isoformat():
-        return {**empty, "status": "missing_data", "note": "交易日历未覆盖发布时间，无法核定首个交易日"}
+        return None, "交易日历覆盖不足，无法核定观察窗口"
+    return eligible, None
+
+
+def selection_outcome(report: dict, sessions: int, rows: list, indexes: dict,
+                      calendar: list[str], now: datetime) -> dict:
+    empty = {"status": "pending", "returnPct": None, "maxDrawdownPct": None, "benchmarks": {},
+             "entryDate": None, "exitDate": None, "note": "等待发布后交易日行情", "horizonSessions": sessions}
+    eligible, error = _selection_sessions(report, sessions, calendar)
+    if error is not None or not eligible:
+        return {**empty, "status": "missing_data", "note": error or "交易日历覆盖不足，无法核定观察窗口"}
     start, target = eligible[0], eligible[sessions - 1]
     span = (date.fromisoformat(target) - date.fromisoformat(start)).days + 1
     synthetic = {"publishedAt": report["published_at"], "result": {"window": {"startDate": start}}}
@@ -51,7 +58,7 @@ def selection_outcome(report: dict, sessions: int, rows: list, indexes: dict,
         if len(day) == 8:
             day = f"{day[:4]}-{day[4:6]}-{day[6:]}"
         converted.append([day, row.get("open"), row.get("close"), row.get("high"), row.get("low")])
-    history = {"rows": normalize_bars(converted, start, target), "source": "AKShare / BaoStock 前复权日线"}
+    history = {"rows": normalize_bars(converted, start, target), "source": "腾讯证券 / BaoStock / 东方财富前复权日线"}
     outcome = evaluate(synthetic, span, history, indexes, calendar, now)
     outcome.pop("path", None)
     return {**outcome, "horizonSessions": sessions, "priceBasis": "前复权价格表现，不计交易成本"}
@@ -66,14 +73,33 @@ def refresh_selections(progress) -> dict:
         saved = {(row["report_id"], row["code"], row["sessions"]): (json.loads(row["result_json"]), row["updated_at"])
                  for row in db.execute("SELECT * FROM selection_outcomes")}
     pending = []
+    closed = last_closed_day(now)
+    report_spans: dict[int, tuple[str, str]] = {}
+
+    def ready(item):
+        return bool(item and item[0]["status"] == "completed" and all(
+            item[0].get("benchmarks", {}).get(code, {}).get("returnPct") is not None for code in BENCHMARKS))
+
     for report in reports:
-        if report["published_at"][:10] > last_closed_day(now):
-            continue
+        published = audited_timestamp(report.get("published_at"))
+        if published is not None:
+            published_day = published.astimezone(database.CHINA_TZ).date().isoformat()
+            if published_day > closed:
+                continue
+            eligible_first, _ = _selection_sessions(report, 1, calendar)
+            if eligible_first and eligible_first[0] > closed:
+                # Published after 09:30 (e.g. evening/intraday) or before a holiday:
+                # wait until the first eligible session actually closes.
+                continue
+            eligible_max, _ = _selection_sessions(report, max(HORIZONS), calendar)
+            if eligible_max:
+                report_spans[report["id"]] = (eligible_max[0], min(eligible_max[-1], closed))
+            elif eligible_first:
+                report_spans[report["id"]] = (eligible_first[0], closed)
+            else:
+                report_spans[report["id"]] = (published_day, closed)
         for pick in json.loads(report["picks_json"]):
             old = [saved.get((report["id"], pick["code"], n)) for n in HORIZONS]
-            def ready(item):
-                return item and item[0]["status"] == "completed" and all(
-                    item[0].get("benchmarks", {}).get(code, {}).get("returnPct") is not None for code in BENCHMARKS)
             if all(ready(item) for item in old):
                 continue
             if all(item and (ready(item) or tracking_is_current(item[0], calendar, now)) and all(
@@ -84,9 +110,10 @@ def refresh_selections(progress) -> dict:
     batch = sorted(pending, key=lambda item: (item[0], item[1]["id"]))[:24]
     progress(0, len(batch), "核对选股后的真实日线")
     histories = fetch_batch(list(dict.fromkeys(pick["code"] for _, _, pick in batch)), stock_history, background=True)
-    end = last_closed_day(now)
-    index_requests = list(dict.fromkeys(history_request(code, report["published_at"][:10], end, closed=end)
-                                       for _, report, _ in batch for code in BENCHMARKS))
+    index_requests = list(dict.fromkeys(
+        history_request(code, *report_spans[report["id"]], closed=closed)
+        for _, report, _ in batch if report["id"] in report_spans for code in BENCHMARKS
+    ))
     index_prices = fetch_batch(index_requests, lambda item: index_history(*item), background=True)
     missing, waiting, benchmark_waiting = 0, 0, 0
     attempted = getattr(histories, "attempted", set(histories))
@@ -95,16 +122,19 @@ def refresh_selections(progress) -> dict:
                 getattr(histories, "errors", {}).get(pick["code"]) in HISTORY_WAITING_KINDS):
             waiting += 1
             continue
-        start = report["published_at"][:10]
-        indexes = {code: history_result(index_prices, history_request(code, start, end, closed=end)) for code in BENCHMARKS}
+        span = report_spans.get(report["id"])
+        indexes = ({code: history_result(index_prices, history_request(code, *span, closed=closed)) for code in BENCHMARKS}
+                   if span else {})
         outcomes = []
         for n in HORIZONS:
+            if ready(saved.get((report["id"], pick["code"], n))):
+                continue
             value = selection_outcome(report, n, histories.get(pick["code"], []), indexes, calendar, now)
             if value.get("dataStatus") == "unavailable" or value["status"] == "missing_data":
                 missing += 1
             elif value.get("returnPct") is not None:
                 absent = [code for code in BENCHMARKS if value.get("benchmarks", {}).get(code, {}).get("returnPct") is None]
-                if any(indexes[code].get("errorKind") not in HISTORY_WAITING_KINDS for code in absent):
+                if any(indexes.get(code, {}).get("errorKind") not in HISTORY_WAITING_KINDS for code in absent):
                     missing += 1
                 elif absent:
                     benchmark_waiting += 1

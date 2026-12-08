@@ -8,6 +8,10 @@ const venvPython = join(root, '.venv', 'bin', 'python');
 
 function run(command, args) {
   const result = spawnSync(command, args, { cwd: root, stdio: 'inherit' });
+  if (result.error) {
+    process.stderr.write(`执行失败（${command}）：${result.error.message}\n`);
+    process.exit(1);
+  }
   if (result.status !== 0) process.exit(result.status ?? 1);
 }
 

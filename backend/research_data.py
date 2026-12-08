@@ -89,6 +89,8 @@ def index_history(code: str, start: str, end: str) -> dict:
     newly_read = True
 
     def complete(value):
+        if required_start > required_end:
+            return False
         return history_covers_window(value.get("rows", []), required_start, required_end, calendar)
 
     def reusable(value):
@@ -100,21 +102,33 @@ def index_history(code: str, start: str, end: str) -> dict:
                 and window[0] <= required_start and window[1] >= required_end)
 
     def save_archive(value):
-        archive = {**value, "code": code}
-        previous = cache_get(archive_key(code))
-        if isinstance(previous, dict):
-            previous = clean_history(previous, "0001-01-01", "9999-12-31")
-            combined = join_histories(previous, archive)
-            if combined is not None:
-                archive = combined
-            elif not {row["date"] for row in previous["rows"]}.issubset({row["date"] for row in archive["rows"]}):
-                # A narrow independent source/revised basis cannot erase a
-                # larger verified archive. Its own dated window is still saved.
-                return
-        archive["rows"] = archive["rows"][-ARCHIVE_ROWS:]
-        for key in ("error", "errorKind", "refreshError", "_checkedWindow"):
-            archive.pop(key, None)
-        cache_put(archive_key(code), archive)
+        key = archive_key(code)
+        with _locks_guard:
+            archive_lock = _locks.setdefault(key, threading.Lock())
+        with archive_lock, database._write_lock, database.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            archive = {**value, "code": code}
+            row = db.execute("SELECT payload_json FROM research_cache WHERE cache_key=?", (key,)).fetchone()
+            previous = None
+            if row:
+                try:
+                    previous = json.loads(row["payload_json"])
+                except ValueError:
+                    previous = None
+            if isinstance(previous, dict):
+                previous = clean_history(previous, "0001-01-01", "9999-12-31")
+                combined = join_histories(previous, archive)
+                if combined is not None:
+                    archive = combined
+                elif not {item["date"] for item in previous["rows"]}.issubset({item["date"] for item in archive["rows"]}):
+                    # A narrow independent source/revised basis cannot erase a
+                    # larger verified archive. Its own dated window is still saved.
+                    return
+            archive["rows"] = archive["rows"][-ARCHIVE_ROWS:]
+            for field in ("error", "errorKind", "refreshError", "_checkedWindow"):
+                archive.pop(field, None)
+            db.execute("INSERT OR REPLACE INTO research_cache VALUES (?,?,?)",
+                       (key, json.dumps(archive, ensure_ascii=False, separators=(",", ":")), database.now_iso()))
 
     def repair():
         nonlocal newly_read
@@ -205,13 +219,13 @@ def stock_profile(symbol: str) -> dict:
 def stock_series(symbol: str) -> dict:
     rows = stock_history(symbol)
     return {"rows": rows[-120:], "asOf": database.now_iso(), "adjustment": "前复权",
-            "source": "AKShare / BaoStock 日线", "warning": None if rows else "日线暂不可用，请稍后重试"}
+            "source": "腾讯证券 / BaoStock / 东方财富日线", "warning": None if rows else "日线暂不可用，请稍后重试"}
 
 
 def stock_news(symbol: str) -> dict:
     def fetch():
         stock = stock_basic(symbol)
-        return {"items": ConceptResearchClient().news(stock["name"], symbol),
+        return {"items": ConceptResearchClient().news(stock["name"], symbol, expand_terms=False),
                 "asOf": database.now_iso()}
     return shared_read(f"stock-news:{symbol}", fetch, 1800)
 
@@ -280,11 +294,16 @@ def refresh_rotation(progress) -> dict:
         progress(refreshed + missing, min(40, len(pending)), "核对概念轮动日线")
     allowed = {board["code"] for board in universe["boards"]}
     updated = sum(row.get('asOf') == end for code, row in records.items() if code in allowed)
-    result = {"items": [row for code, row in records.items() if code in allowed], "asOf": end if updated else saved.get('asOf', end),
-              "totalCount": len(allowed), "universeAsOf": universe["asOf"], "updatedAt": database.now_iso(),
-              "sourceProvider": universe.get("provider") or single_provider(universe["boards"]),
-              "scope": universe.get("scope") or "已保存的概念范围，排名仅代表已核对样本",
-              "attempted": {code: value for code, value in attempted.items() if code in allowed}}
+    if updated == 0 and saved.get("items"):
+        # Preserve the last verified rotation population and its real timestamp when
+        # a batch refreshes zero items (e.g., an outage or a new THS daily sample).
+        result = {**saved, "attempted": {code: value for code, value in attempted.items() if code in allowed}}
+    else:
+        result = {"items": [row for code, row in records.items() if code in allowed], "asOf": end if updated else saved.get('asOf', end),
+                  "totalCount": len(allowed), "universeAsOf": universe["asOf"], "updatedAt": database.now_iso(),
+                  "sourceProvider": universe.get("provider") or single_provider(universe["boards"]),
+                  "scope": universe.get("scope") or "已保存的概念范围，排名仅代表已核对样本",
+                  "attempted": {code: value for code, value in attempted.items() if code in allowed}}
     cache_put("rotation", result)
     if missing:
         raise RuntimeError(f'本批已核对 {refreshed} 项，仍有 {missing} 项概念日线不完整，另有 {waiting} 项等待读取；已保留此前结果，稍后可继续分批核对')

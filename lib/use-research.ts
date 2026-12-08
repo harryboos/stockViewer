@@ -20,5 +20,10 @@ export function useResearch<T>(url: string, interval: Polling<T> = 0) {
       : latest => latest && interval.isActive(latest) ? interval.active : interval.idle,
     refreshOnVisible: Boolean(interval),
   }), [url, interval, revision]);
-  return { data: record?.url === url ? record.value : null, error: failure?.url === url ? failure.message : null, refresh };
+  return {
+    data: record?.url === url ? record.value : null,
+    previousData: record?.value ?? null,
+    error: failure?.url === url ? failure.message : null,
+    refresh,
+  };
 }

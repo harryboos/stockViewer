@@ -67,7 +67,7 @@ class MarketDataServiceTests(unittest.TestCase):
 
     def test_spot_frame_prefers_delay_route_without_calling_akshare(self) -> None:
         client = Mock()
-        service = MarketDataService(eastmoney_client=client)
+        service = MarketDataService(eastmoney_client=client, spot_source="eastmoney")
         frame = pd.DataFrame([{"代码": "600519", "名称": "贵州茅台", "最新价": 1500.0}])
         akshare = Mock()
         client.spot_frame.return_value = frame
@@ -87,7 +87,7 @@ class MarketDataServiceTests(unittest.TestCase):
         client.spot_frame.side_effect = RuntimeError("blocked")
         tencent = Mock()
         tencent.spot_frame.side_effect = RuntimeError("blocked")
-        service = MarketDataService(eastmoney_client=client, tencent_client=tencent)
+        service = MarketDataService(eastmoney_client=client, tencent_client=tencent, spot_source="eastmoney")
         frame = pd.DataFrame([{"代码": "600519", "名称": "贵州茅台", "最新价": 1500.0}])
         akshare = Mock()
         akshare.stock_zh_a_spot_em.return_value = frame
@@ -327,7 +327,9 @@ class MarketDataServiceTests(unittest.TestCase):
         )
 
     def test_history_batch_reuses_one_baostock_session(self) -> None:
-        service = MarketDataService()
+        tencent = Mock()
+        tencent.stock_history.side_effect = RuntimeError("tencent offline")
+        service = MarketDataService(tencent_client=tencent)
         baostock = Mock()
         query = Mock(error_code="0")
         query.next.return_value = False

@@ -86,7 +86,7 @@ class StockPromptExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["result"]["snapshotDate"], "2026-10-09")
         self.assertEqual(result["result"]["candidateCount"], 1)
         self.assertEqual(result["result"]["limitations"], list(ai.SNAPSHOT_LIMITATIONS))
-        self.assertEqual(result["promptVersion"], "6")
+        self.assertEqual(result["promptVersion"], "7")
         model.assert_awaited_once()
 
     async def test_valid_candidates_can_produce_observation_without_forcing_picks(self):

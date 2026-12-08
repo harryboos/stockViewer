@@ -22,13 +22,27 @@ const backend = spawn(
 const frontend = spawn(vinext, [mode], { cwd: root, stdio: 'inherit', env: stackEnv });
 const children = [backend, frontend];
 let stopping = false;
+let forceTimer = null;
+
+function isRunning(child) {
+  return child.exitCode === null && child.signalCode === null;
+}
+
+function killChildren(signal) {
+  for (const child of children) {
+    if (isRunning(child)) child.kill(signal);
+  }
+}
 
 function stop(signal = 'SIGTERM') {
-  if (stopping) return;
-  stopping = true;
-  for (const child of children) {
-    if (!child.killed) child.kill(signal);
+  if (stopping) {
+    killChildren('SIGKILL');
+    return;
   }
+  stopping = true;
+  killChildren(signal);
+  forceTimer = setTimeout(() => killChildren('SIGKILL'), 10_000);
+  forceTimer.unref();
 }
 
 for (const child of children) {
@@ -40,8 +54,13 @@ for (const child of children) {
   child.on('exit', (code, signal) => {
     if (!stopping) {
       stop();
-      process.exitCode = code ?? (signal ? 1 : 0);
+      // Unexpected exit of either service must return non-zero even if exit code was 0.
+      process.exitCode = code || 1;
+    } else if (children.every((item) => !isRunning(item)) && forceTimer) {
+      clearTimeout(forceTimer);
+      forceTimer = null;
     }
+    void signal;
   });
 }
 process.on('SIGINT', () => stop('SIGTERM'));

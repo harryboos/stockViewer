@@ -177,6 +177,68 @@ def probe(source: str, code: str, start: str, end: str) -> dict:
     return result
 
 
+def probe_stocks() -> list[dict]:
+    """Read-only live diagnostic for A-share stock quotes, history, turnover, and dividends."""
+    from .data_sources import MarketDataService
+    from .eastmoney import EastmoneyClient
+    from .sina import SinaClient
+    from .tencent import TencentClient
+
+    today = datetime.now(CHINA_TZ).date()
+    start = today - timedelta(days=30)
+    sample_codes = ["600519.SH", "000001.SZ", "300750.SZ", "688981.SH", "920002.BJ"]
+    tencent, sina, eastmoney = TencentClient(), SinaClient(), EastmoneyClient()
+    service = MarketDataService(eastmoney, tencent, sina)
+
+    def run_check(name: str, fn) -> dict:
+        clock = time.monotonic()
+        try:
+            detail = fn()
+            return {"source": name, "status": "available", **detail, "elapsedSeconds": round(time.monotonic() - clock, 3)}
+        except Exception as error:
+            return {"source": name, "status": "unavailable", "errorKind": board_error_kind(error),
+                    "reason": source_failure_reason(error), "elapsedSeconds": round(time.monotonic() - clock, 3)}
+
+    def check_tencent_qt() -> dict:
+        rows = tencent.qt_quotes(sample_codes)
+        return {"count": len(rows), "codes": [row["tsCode"] for row in rows],
+                "tradeDates": sorted({row["tradeDate"] for row in rows}),
+                "hasDividendYield": any(row.get("dividendYield") is not None for row in rows)}
+
+    def check_sina_hq() -> dict:
+        rows = sina.batch_quotes(sample_codes)
+        return {"count": len(rows), "codes": [row["tsCode"] for row in rows],
+                "tradeDates": sorted({row["tradeDate"] for row in rows})}
+
+    def check_tencent_hist() -> dict:
+        counts = {code.split(".")[0]: len(tencent.stock_history(code.split(".")[0], start, today)) for code in sample_codes}
+        return {"counts": counts, "supportsBse": counts.get("920002", 0) > 0}
+
+    def check_tencent_turnover() -> dict:
+        rows = tencent.index_turnover_history(start, today)
+        return {"rowCount": len(rows), "last": rows[-1] if rows else None}
+
+    def check_baostock_hist() -> dict:
+        with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+            rows = service._baostock_history("600519", start, today)
+        return {"rowCount": len(rows), "lastDate": rows[-1]["date"] if rows else None}
+
+    def check_eastmoney_hist() -> dict:
+        rows = eastmoney.stock_history("600519", start, today)
+        return {"rowCount": len(rows), "lastDate": rows[-1]["date"] if rows else None}
+
+    checks = [
+        ("tencent_qt_quotes", check_tencent_qt),
+        ("sina_batch_quotes", check_sina_hq),
+        ("tencent_stock_history_qfq", check_tencent_hist),
+        ("tencent_index_turnover", check_tencent_turnover),
+        ("baostock_stock_history", check_baostock_hist),
+        ("eastmoney_stock_history", check_eastmoney_hist),
+    ]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        return list(pool.map(lambda item: run_check(*item), checks))
+
+
 def main() -> None:
     today = datetime.now(CHINA_TZ).date()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -185,6 +247,7 @@ def main() -> None:
     parser.add_argument("--sources", nargs="+", choices=("eastmoney", "tencent", "sina", "tushare", "ths", "auto"),
                         default=["eastmoney", "tencent", "sina", "tushare", "ths"])
     parser.add_argument("--boards", action="store_true", help="独立检查板块列表，替代默认的历史日线检查")
+    parser.add_argument("--stocks", action="store_true", help="只读检查个股实时行情、前复权日线、股息率与沪深成交额来源")
     parser.add_argument("--board-sources", nargs="+", choices=("eastmoney", "akshare"), default=["eastmoney", "akshare"])
     parser.add_argument("--board-timeout", type=float, default=75, help="每项板块检查的硬超时秒数（5–90，默认75）")
     parser.add_argument("--board-child", nargs=2, help=argparse.SUPPRESS)
@@ -194,6 +257,11 @@ def main() -> None:
         if source not in {"eastmoney", "akshare"} or kind not in {"industry", "concept"}:
             parser.error("unknown board source or kind")
         print(json.dumps(_board_child(source, kind), ensure_ascii=False))
+        return
+    if args.stocks:
+        print(json.dumps({"testedAt": datetime.now(CHINA_TZ).isoformat(), "mode": "stocks",
+                          "note": "只读检查个股行情与日线各独立提供方（沪深/创业板/科创板/北交所样本），未写数据库或调用 AI。",
+                          "results": probe_stocks()}, ensure_ascii=False, indent=2))
         return
     if args.boards:
         if not math.isfinite(args.board_timeout) or not 5 <= args.board_timeout <= 90:

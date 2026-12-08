@@ -226,6 +226,10 @@ export type SectorOverview = {
   source: string;
   sourceProvider?: 'ths' | 'eastmoney';
   scope?: string;
+  usingCachedSnapshot?: boolean;
+  refreshStatus?: 'succeeded' | 'partial' | 'failed';
+  refreshError?: string | null;
+  refreshAttemptedAt?: string | null;
   summary: {
     industryCount: number;
     conceptCount: number;

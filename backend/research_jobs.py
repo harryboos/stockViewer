@@ -21,6 +21,16 @@ _starts: dict[str, asyncio.Task] = {}
 ai_token: ContextVar[str | None] = ContextVar("research_ai_token", default=None)
 
 
+def _parse_china_dt(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed.replace(tzinfo=database.CHINA_TZ) if parsed.tzinfo is None else parsed.astimezone(database.CHINA_TZ)
+
+
 def job_status(key: str) -> dict:
     with database.connection() as db:
         row = db.execute("SELECT * FROM research_jobs WHERE job_key=?", (key,)).fetchone()
@@ -28,7 +38,8 @@ def job_status(key: str) -> dict:
         return {"key": key, "name": LABELS[key], "status": "idle", "progress": {}, "error": None}
     value = {"key": key, "name": LABELS[key], "status": row["status"], "startedAt": row["started_at"],
              "finishedAt": row["finished_at"], "progress": json.loads(row["progress_json"] or "{}"), "error": row["error"]}
-    if value["status"] == "running" and (datetime.now(database.CHINA_TZ) - datetime.fromisoformat(row["started_at"])).total_seconds() > 1200:
+    started = _parse_china_dt(row["started_at"])
+    if value["status"] == "running" and (started is None or (datetime.now(database.CHINA_TZ) - started).total_seconds() > 1200):
         value.update(status="failed", error="上次任务已中断，可重试")
     return value
 
@@ -37,7 +48,7 @@ def _claim(key: str) -> str | None:
     with database._write_lock, database.connection() as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT * FROM research_jobs WHERE job_key=?", (key,)).fetchone()
-        if row and row["status"] == "running" and row["started_at"] > (datetime.now(database.CHINA_TZ) - timedelta(minutes=20)).isoformat():
+        if row and row["status"] == "running" and row["started_at"] > (datetime.now(database.CHINA_TZ) - timedelta(minutes=20)).isoformat(timespec="seconds"):
             return None
         token = uuid4().hex
         db.execute("INSERT OR REPLACE INTO research_jobs VALUES (?,?, 'running', ?,NULL,'{}',NULL)",
@@ -135,7 +146,8 @@ def operations_payload() -> dict:
             attempt.update(status='failed', stage='已中断或超时')
     sources = []
     def source(key: str, name: str, updated: str | None, error: str | None, trade_date: str | None):
-        age = (now - datetime.fromisoformat(updated)).total_seconds() if updated else None
+        parsed = _parse_china_dt(updated)
+        age = (now - parsed).total_seconds() if parsed is not None else None
         state = "unavailable" if not updated else "degraded" if error else "fresh" if age is not None and age <= 900 else "cached"
         sources.append({"key": key, "name": name, "updatedAt": updated, "tradeDate": trade_date, "state": state, "error": error})
     source("quotes", "个股行情", quote["fetched"], market_data.status().get("error"), quote["day"])
