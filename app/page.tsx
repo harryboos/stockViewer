@@ -232,6 +232,14 @@ export default function Home() {
     } catch (cause) { setToast(errorMessage(cause, '添加失败')); }
   }
 
+  const watchCodes = useMemo(() => new Set(stocks.map(stock => stock.tsCode)), [stocks]);
+
+  async function addScreenerStock(tsCode: string, name: string) {
+    const [symbol, suffix] = tsCode.split('.');
+    const exchange = suffix === 'SH' ? 'SSE' : suffix === 'SZ' ? 'SZSE' : 'BSE';
+    await addStock({ tsCode, symbol, name, area: null, industry: null, market: null, exchange, listDate: null });
+  }
+
   function updateAddQuery(value: string) {
     setAddQuery(value);
     setSearchResults([]);
@@ -302,6 +310,8 @@ export default function Home() {
           onRerun={rerunStrategies}
           aiLoading={aiSubmitting}
           onGenerateAi={(provider, failedOnly) => void generateAi(provider, failedOnly)}
+          watchCodes={watchCodes}
+          onAddWatch={addScreenerStock}
         />
       ) : activeTab === 'market' ? (
         <MarketOverviewView

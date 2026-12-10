@@ -243,13 +243,16 @@ class TencentClient:
         quoted_at = self._quote_timestamp()
         fields = {"名称": "name", "最新价": "zxj", "涨跌幅": "zdf", "涨跌额": "zd",
                   "成交量": "volume", "换手率": "hsl", "量比": "lb", "振幅": "zf",
-                  "市盈率-TTM": "pe_ttm", "市净率": "pn"}
+                  "市盈率-TTM": "pe_ttm", "市净率": "pn",
+                  "5日涨跌幅": "zdf_d5", "10日涨跌幅": "zdf_d10",
+                  "20日涨跌幅": "zdf_d20", "60日涨跌幅": "zdf_d60"}
         normalized = []
         for row in rows:
             item = {key: row.get(field) for key, field in fields.items()}
             item.update({"代码": row["code"][2:], "行情时间": quoted_at})
-            # Tencent's volume is in lots, turnover in 万元 and market caps in 亿元.
+            # Tencent's volume is in lots, turnover/zljlr in 万元 and market caps in 亿元.
             for key, field, scale in (("成交额", "turnover", 10_000),
+                                      ("主力净流入", "zljlr", 10_000),
                                       ("总市值", "zsz", 100_000_000),
                                       ("流通市值", "ltsz", 100_000_000)):
                 number = self._number(row.get(field))

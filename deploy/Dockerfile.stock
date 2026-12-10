@@ -24,8 +24,15 @@ RUN python3 -m venv .venv \
     && .venv/bin/pip install --no-cache-dir --upgrade pip \
     && .venv/bin/pip install --no-cache-dir -r backend/requirements.txt
 
-COPY . .
+# Keep backend code and operational files out of the frontend build cache key.
+COPY next.config.ts vite.config.ts tsconfig.json ./
+COPY .openai/hosting.json ./.openai/hosting.json
+COPY app/ ./app/
+COPY components/ ./components/
+COPY lib/ ./lib/
+COPY public/ ./public/
 RUN npm run build
+COPY . .
 
 ENV NODE_ENV=production
 

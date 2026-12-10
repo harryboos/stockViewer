@@ -2,7 +2,9 @@
 
 import { useState } from 'react';
 import { useResearch } from '@/lib/use-research';
-import type { ConceptComparison, Operations, Rotation, SelectionHistory } from '@/lib/research-types';
+import type {
+  ConceptComparison, Operations, Rotation, SelectionFamily, SelectionHistory, SelectionSummaryRow,
+} from '@/lib/research-types';
 import { percent, timestamp, tone, percentagePoints as diff, decimal, rate } from '@/lib/format';
 import { JobButton, JobControl, ResearchError } from './research-common';
 import { StockLink } from './stock-detail';
@@ -51,19 +53,175 @@ export function RotationPanel() {
   </section>;
 }
 
+const FAMILY_LABEL: Record<SelectionFamily, string> = {
+  rule: '规则', ai: 'AI', consensus: '共识', custom: '自建', other: '其他',
+};
+
+type ScorecardSortKey = 'averageReturnPct' | 'medianReturnPct' | 'positiveRate' | 'winLossRatio' | 'sseExcess' | 'sampleCount';
+
+function sortScorecardRows(rows: SelectionSummaryRow[], sortBy: ScorecardSortKey): SelectionSummaryRow[] {
+  const metric = (row: SelectionSummaryRow): number | null => {
+    if (sortBy === 'sseExcess') return row.benchmarks.sh000001?.averageExcessPct ?? null;
+    if (sortBy === 'sampleCount') return row.sampleCount;
+    return row[sortBy] ?? null;
+  };
+  return [...rows].sort((a, b) => {
+    const aHas = a.sampleCount > 0 ? 1 : 0;
+    const bHas = b.sampleCount > 0 ? 1 : 0;
+    if (aHas !== bHas) return bHas - aHas;
+    const av = metric(a);
+    const bv = metric(b);
+    if (av === null && bv === null) return a.key.localeCompare(b.key);
+    if (av === null) return 1;
+    if (bv === null) return -1;
+    return bv - av || b.sampleCount - a.sampleCount || a.key.localeCompare(b.key);
+  });
+}
+
+export function SelectionScorecardBody({
+  data,
+  familyFilter,
+  strategy,
+  sortBy,
+}: {
+  data: SelectionHistory;
+  familyFilter: 'all' | SelectionFamily;
+  strategy: string;
+  sortBy: ScorecardSortKey;
+}) {
+  const cohorts = data.cohorts
+    ? (['rule', 'ai', 'consensus', 'custom'] as const)
+      .map(key => data.cohorts![key])
+      .filter(cohort => cohort && (cohort.totalCount > 0 || cohort.family === 'rule' || cohort.family === 'ai'))
+    : [];
+  const filteredRows = sortScorecardRows(
+    data.summaries.filter(row => {
+      if (strategy && row.key !== strategy) return false;
+      if (familyFilter !== 'all' && (row.family ?? 'other') !== familyFilter) return false;
+      return true;
+    }),
+    sortBy,
+  );
+  const paired = data.pairedComparison;
+
+  return <>
+    {!!cohorts.length && (
+      <div className="scorecard-cohorts" aria-label="规则与AI分类汇总">
+        {cohorts.map(cohort => (
+          <article className={`scorecard-cohort cohort-${cohort.family}`} key={cohort.family}>
+            <div className="scorecard-cohort-head">
+              <strong>{cohort.label}</strong>
+              <span>{cohort.days} 日 · {cohort.sampleCount} 到期</span>
+            </div>
+            <div className="scorecard-cohort-value">
+              <b className={tone(cohort.averageReturnPct)}>{percent(cohort.averageReturnPct)}</b>
+              <small>中位 {percent(cohort.medianReturnPct ?? null)} · 胜率 {rate(cohort.positiveRate)}</small>
+            </div>
+            <small>超额(上证) {diff(cohort.benchmarks.sh000001.averageExcessPct)} · 盈亏比 {decimal(cohort.winLossRatio ?? null)}</small>
+          </article>
+        ))}
+      </div>
+    )}
+
+    {paired && paired.sharedDays > 0 && (
+      <div className="scorecard-paired" role="region" aria-label="同日配对对比">
+        <strong>同日配对对比（{paired.sharedDays} 个重叠选股日）</strong>
+        <p>
+          规则策略：均值 <b className={tone(paired.rule.averageReturnPct)}>{percent(paired.rule.averageReturnPct)}</b> · 中位 {percent(paired.rule.medianReturnPct ?? null)} · 胜率 {rate(paired.rule.positiveRate)}（{paired.rule.sampleCount} 样本）
+          {' ｜ '}
+          AI 模型：均值 <b className={tone(paired.ai.averageReturnPct)}>{percent(paired.ai.averageReturnPct)}</b> · 中位 {percent(paired.ai.medianReturnPct ?? null)} · 胜率 {rate(paired.ai.positiveRate)}（{paired.ai.sampleCount} 样本）
+        </p>
+      </div>
+    )}
+
+    {!!filteredRows.length && (
+      <div className="research-table-wrap" role="region" aria-label="研究数据，可横向滚动" tabIndex={0}>
+        <table className="research-table">
+          <thead>
+            <tr>
+              <th>排名 / 策略</th>
+              <th>到期样本</th>
+              <th>平均 / 中位涨幅</th>
+              <th>上涨比例 / 盈亏比</th>
+              <th>最佳 / 最差</th>
+              <th>平均最大回撤</th>
+              <th>超额：上证 / 科创50</th>
+            </tr>
+          </thead>
+          <tbody>
+            {filteredRows.map((row, index) => {
+              const family = row.family ?? 'other';
+              return (
+                <tr key={row.key}>
+                  <th>
+                    <span className="scorecard-rank">{index + 1}</span>
+                    <span className={`scorecard-badge badge-${family}`}>{FAMILY_LABEL[family]}</span>
+                    {' '}{row.name}
+                    <small>{row.days} 个选股日 · {row.trackingCount} 个跟踪中{row.missingCount ? ` · ${row.missingCount} 缺日线` : ''}</small>
+                  </th>
+                  <td>{row.sampleCount}</td>
+                  <td>
+                    <span className={tone(row.averageReturnPct)}>{percent(row.averageReturnPct)}</span>
+                    <small>中位 {percent(row.medianReturnPct ?? null)}</small>
+                  </td>
+                  <td>
+                    {rate(row.positiveRate)}
+                    <small>盈亏比 {decimal(row.winLossRatio ?? null)}</small>
+                  </td>
+                  <td>
+                    <span className={tone(row.bestReturnPct ?? null)}>{percent(row.bestReturnPct ?? null)}</span>
+                    {' / '}
+                    <span className={tone(row.worstReturnPct ?? null)}>{percent(row.worstReturnPct ?? null)}</span>
+                  </td>
+                  <td>{percent(row.averageDrawdownPct)}</td>
+                  <td>
+                    {diff(row.benchmarks.sh000001.averageExcessPct)} / {diff(row.benchmarks.sh000688.averageExcessPct)}
+                    <small>配对样本 {row.benchmarks.sh000001.sampleCount} / {row.benchmarks.sh000688.sampleCount}</small>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    )}
+  </>;
+}
+
 export function SelectionHistoryPanel() {
-  const [sessions, setSessions] = useState(10); const [strategy, setStrategy] = useState(''); const [page, setPage] = useState(1);
+  const [sessions, setSessions] = useState(10);
+  const [strategy, setStrategy] = useState('');
+  const [familyFilter, setFamilyFilter] = useState<'all' | SelectionFamily>('all');
+  const [sortBy, setSortBy] = useState<ScorecardSortKey>('averageReturnPct');
+  const [page, setPage] = useState(1);
   const { data, previousData, error, refresh } = useResearch<SelectionHistory>(`/api/research/selections?sessions=${sessions}&page=${page}&strategy=${encodeURIComponent(strategy)}`, 12_000);
   const summaryOptions = data?.summaries ?? previousData?.summaries ?? [];
   const pageSize = data?.pageSize || 10;
-  return <section className="research-panel"><header className="research-heading"><div><p className="eyebrow">规则策略与 AI 的共同成绩单</p><h2>历史选股表现</h2><p>升级后固定每天首次成功选股，从实际发布后首个交易日开盘开始观察。</p></div><JobButton jobKey="selections" label="更新历史成绩" /></header>
-    <ResearchError error={error} retry={refresh} /><div className="research-filters"><div className="feedback-periods">{[5, 10, 20].map(value => <button key={value} aria-pressed={sessions === value} onClick={() => { setSessions(value); setPage(1); }}>{value} 个交易日</button>)}</div><select aria-label="筛选历史策略" value={strategy} onChange={event => { setStrategy(event.target.value); setPage(1); }}><option value="">全部策略</option>{summaryOptions.map(row => <option key={row.key} value={row.key}>{row.name}</option>)}</select></div>
+  return <section className="research-panel"><header className="research-heading"><div><p className="eyebrow">规则策略与 AI 的共同成绩单</p><h2>历史选股表现</h2><p>固定每天首次成功选股，从实际发布后首个交易日开盘开始观察；支持按规则、AI、多策略共识与自建策略横向比较。</p></div><JobButton jobKey="selections" label="更新历史成绩" /></header>
+    <ResearchError error={error} retry={refresh} />
+    <div className="research-filters">
+      <div className="feedback-periods">{[5, 10, 20].map(value => <button key={value} type="button" aria-pressed={sessions === value} onClick={() => { setSessions(value); setPage(1); }}>{value} 个交易日</button>)}</div>
+      <div className="feedback-periods" aria-label="按策略类型筛选">
+        {([['all', '全部'], ['rule', '规则'], ['ai', 'AI'], ['consensus', '共识'], ['custom', '自建']] as const).map(([value, label]) => (
+          <button key={value} type="button" aria-pressed={familyFilter === value} onClick={() => { setFamilyFilter(value); setStrategy(''); setPage(1); }}>{label}</button>
+        ))}
+      </div>
+      <select aria-label="筛选历史策略" value={strategy} onChange={event => { setStrategy(event.target.value); setPage(1); }}><option value="">全部策略</option>{summaryOptions.filter(row => row.key !== 'consensus:multi').map(row => <option key={row.key} value={row.key}>{row.name}</option>)}</select>
+      <select aria-label="排行榜排序方式" value={sortBy} onChange={event => setSortBy(event.target.value as ScorecardSortKey)}>
+        <option value="averageReturnPct">按平均涨幅排序</option>
+        <option value="medianReturnPct">按中位涨幅排序</option>
+        <option value="positiveRate">按上涨比例排序</option>
+        <option value="winLossRatio">按盈亏比排序</option>
+        <option value="sseExcess">按上证超额排序</option>
+        <option value="sampleCount">按到期样本数排序</option>
+      </select>
+    </div>
     {!data && !error && <p className="concept-ai-state">正在读取历史选股表现…</p>}
-    {!!data?.summaries.length && <div className="research-table-wrap" role="region" aria-label="研究数据，可横向滚动" tabIndex={0}><table className="research-table"><thead><tr><th>策略</th><th>到期样本</th><th>平均涨幅</th><th>上涨比例</th><th>平均最大回撤</th><th>超额：上证 / 科创50</th></tr></thead><tbody>{data.summaries.filter(row => !strategy || row.key === strategy).map(row => <tr key={row.key}><th>{row.name}<small>{row.days} 个选股日 · {row.trackingCount} 个跟踪中</small></th><td>{row.sampleCount}</td><td className={tone(row.averageReturnPct)}>{percent(row.averageReturnPct)}</td><td>{rate(row.positiveRate)}</td><td>{percent(row.averageDrawdownPct)}</td><td>{diff(row.benchmarks.sh000001.averageExcessPct)} / {diff(row.benchmarks.sh000688.averageExcessPct)}<small>配对样本 {row.benchmarks.sh000001.sampleCount} / {row.benchmarks.sh000688.sampleCount}</small></td></tr>)}</tbody></table></div>}
-    {data && !data.total && <p className="concept-ai-state">暂无已保存的选股档案；完成规则策略或 AI 选股后自动留档，不补造历史名单。</p>}
+    {data && <SelectionScorecardBody data={data} familyFilter={familyFilter} strategy={strategy} sortBy={sortBy} />}
+    {data && !data.total && <p className="concept-ai-state">暂无已保存的选股档案；完成规则策略、AI 选股或自建策略留档后自动追踪，不补造历史名单。</p>}
     <div className="research-records">{data?.entries.map(entry => <details key={entry.id}><summary>{entry.runDate} · {entry.name} · {entry.picks.length} 只</summary><small>真实发布于 {timestamp(entry.publishedAt)} · {entry.origin === 'retained_cache' ? '升级前留存版本，无法确认是否当日首版' : '当日首次成功名单'}</small>{entry.picks.map(pick => <div className="selection-pick" key={pick.code}><StockLink code={pick.code}>{pick.name} {pick.code}</StockLink><strong className={tone(pick.outcome.returnPct ?? null)}>{percent(pick.outcome.returnPct ?? null)}</strong><span>{pick.outcome.status === 'completed' ? '已到期' : '跟踪 / 等待数据'} · {pick.outcome.entryDate || '—'} → {pick.outcome.exitDate || '—'}</span><p>{pick.outcome.note}</p><small>{pick.reason}</small></div>)}</details>)}</div>
     {!!data && data.total > pageSize && <div className="feedback-pagination"><button disabled={page <= 1} onClick={() => setPage(value => value - 1)}>上一页</button><span>{page} / {Math.ceil(data.total / pageSize)}</span><button disabled={page * pageSize >= data.total} onClick={() => setPage(value => value + 1)}>下一页</button></div>}
-    <p className="data-note">升级前缓存按其实际保存版本与发布时间评估，不能恢复已被覆盖的首版。仅到期且数据完整的个股样本计入均值，等权统计；重叠样本不独立。前复权价格表现未计手续费、滑点、涨跌停成交限制，不是实际组合收益。缺失或停牌期间不拼接成完整窗口。</p>
+    <p className="data-note">升级前缓存按其实际保存版本与发布时间评估，不能恢复已被覆盖的首版。多策略共识按同日至少 2 种独立方法共同选中股票、且取最晚发布时间作为入场基准（无前视偏差）。仅到期且数据完整的个股样本计入均值与中位数，等权统计；重叠样本不独立。前复权价格表现未计手续费、滑点、涨跌停成交限制，不是实际组合收益。</p>
   </section>;
 }
 

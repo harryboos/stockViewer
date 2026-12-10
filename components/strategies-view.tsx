@@ -1,7 +1,11 @@
+'use client';
+
+import { useState } from 'react';
 import { shortTradeDate } from '@/lib/format';
 import { AI_META, PUBLIC_STRATEGY_META, type StrategyMeta } from '@/lib/strategy-meta';
 import { StockLink } from './stock-detail';
 import { SelectionHistoryPanel } from './research-panels';
+import { ScreenerPanel } from './screener-view';
 import {
   AI_PROVIDERS,
   type AiRunView,
@@ -24,6 +28,8 @@ type StrategiesViewProps = {
   onRerun: () => void;
   aiLoading?: boolean;
   onGenerateAi?: (provider?: AiProvider, failedOnly?: boolean) => void;
+  watchCodes?: Set<string>;
+  onAddWatch?: (tsCode: string, name: string) => Promise<void>;
 };
 
 type ExpandableCopyProps = {
@@ -95,7 +101,10 @@ export function StrategiesView({
   onRerun,
   aiLoading = false,
   onGenerateAi,
+  watchCodes,
+  onAddWatch,
 }: StrategiesViewProps) {
+  const [mode, setMode] = useState<'daily' | 'screener'>('daily');
   const publicItems = displayedStrategies(strategies);
   const aiItems = displayedAiRuns(status, aiRuns);
   const completedAiCount = aiRuns.filter((run) => run.status === 'succeeded').length;
@@ -107,7 +116,7 @@ export function StrategiesView({
         <div>
           <p className="eyebrow">多视角选股实验室</p>
           <h1>策略选股</h1>
-          <p className="subtitle">比较规则策略与 AI 观点，跟踪每次选股的后续表现。AI 分析仅在点击生成后运行。</p>
+          <p className="subtitle">比较规则策略与 AI 观点，支持全市场条件筛选与自建策略，并按 5/10/20 个交易日跟踪真实表现。</p>
         </div>
         <div className="strategy-actions">
           <button type="button" className="daily-status daily-button" onClick={onLoad} disabled={loading}>
@@ -120,6 +129,19 @@ export function StrategiesView({
           </button>
         </div>
       </div>
+
+      <div className="strategy-subnav" role="tablist" aria-label="策略实验室模块切换">
+        <button type="button" role="tab" aria-selected={mode === 'daily'} onClick={() => setMode('daily')}>
+          每日规则与 AI · 历史成绩单
+        </button>
+        <button type="button" role="tab" aria-selected={mode === 'screener'} onClick={() => setMode('screener')}>
+          全市场筛选 · 自建策略
+        </button>
+      </div>
+
+      {mode === 'screener' ? (
+        <ScreenerPanel watchCodes={watchCodes} onAddWatch={onAddWatch} />
+      ) : <>
 
       <section className="strategy-section">
         <div className="section-heading">
@@ -261,6 +283,7 @@ export function StrategiesView({
         <p className="summary-footnote">总结只统计页面中已成功取得的真实结果；“多策略共识”表示方法重合，不代表未来上涨概率或买入建议。</p>
       </section>
       <SelectionHistoryPanel />
+      </>}
     </section>
   );
 }

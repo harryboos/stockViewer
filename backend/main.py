@@ -22,7 +22,7 @@ from .forecast_feedback import start_feedback_refresh
 from .forecast_history import get_report, history_payload
 from .data_sources import market_data
 from .strategies import calculate_public_strategies
-from . import research_jobs, research_data, research_store, selection_history, concept_comparison
+from . import research_jobs, research_data, research_store, selection_history, concept_comparison, screener
 
 logger = logging.getLogger(__name__)
 
@@ -292,14 +292,63 @@ async def execute_daily(x_daily_run_secret: str | None = Header(None)) -> dict:
 
 @app.get("/api/research/stock")
 def stock_research(code: str = Query(..., pattern=r"^\d{6}$"),
-                   part: Literal["profile", "history", "news"] = "profile") -> dict:
+                   part: Literal["profile", "history", "news", "fundamentals", "events"] = "profile") -> dict:
     try:
-        return {"profile": research_data.stock_profile, "history": research_data.stock_series,
-                "news": research_data.stock_news}[part](code)
+        return {
+            "profile": research_data.stock_profile,
+            "history": research_data.stock_series,
+            "news": research_data.stock_news,
+            "fundamentals": research_data.stock_fundamentals,
+            "events": research_data.stock_events,
+        }[part](code)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=503, detail="个股资料暂不可用，已加载的其他资料仍可查看") from exc
+
+
+@app.post("/api/screener/run")
+async def run_stock_screener(payload: screener.ScreenerFilterInput) -> dict:
+    try:
+        return await asyncio.to_thread(screener.run_screener, payload, force=payload.force)
+    except Exception as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+@app.get("/api/screener/presets")
+def list_screener_presets() -> dict:
+    return screener.list_presets()
+
+
+@app.post("/api/screener/presets")
+def save_screener_preset(payload: screener.CustomStrategyInput) -> dict:
+    try:
+        return {"preset": screener.save_preset(payload), **screener.list_presets()}
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.delete("/api/screener/presets")
+def delete_screener_preset(id: int = Query(..., ge=1)) -> dict:
+    try:
+        screener.delete_preset(id)
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    return {"ok": True, **screener.list_presets()}
+
+
+@app.post("/api/screener/presets/run")
+async def execute_screener_preset(
+    id: int = Query(..., ge=1),
+    record: bool = Query(False),
+    force: bool = Query(False),
+) -> dict:
+    try:
+        return await asyncio.to_thread(screener.run_preset, id, record=record, force=force)
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except Exception as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
 
 
 @app.get("/api/research/operations")

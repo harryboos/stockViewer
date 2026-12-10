@@ -218,7 +218,7 @@ def stock_profile(symbol: str) -> dict:
 
 def stock_series(symbol: str) -> dict:
     rows = stock_history(symbol)
-    return {"rows": rows[-120:], "asOf": database.now_iso(), "adjustment": "前复权",
+    return {"rows": rows[-160:], "asOf": database.now_iso(), "adjustment": "前复权",
             "source": "腾讯证券 / BaoStock / 东方财富日线", "warning": None if rows else "日线暂不可用，请稍后重试"}
 
 
@@ -228,6 +228,16 @@ def stock_news(symbol: str) -> dict:
         return {"items": ConceptResearchClient().news(stock["name"], symbol, expand_terms=False),
                 "asOf": database.now_iso()}
     return shared_read(f"stock-news:{symbol}", fetch, 1800)
+
+
+def stock_fundamentals(symbol: str) -> dict:
+    from .stock_fundamentals import fetch_fundamentals
+    return shared_read(f"stock-fundamentals:{symbol}", lambda: fetch_fundamentals(symbol), 3600)
+
+
+def stock_events(symbol: str) -> dict:
+    from .stock_fundamentals import fetch_events
+    return shared_read(f"stock-events:{symbol}", lambda: fetch_events(symbol), 1800)
 
 
 def last_closed_day(now: datetime | None = None) -> str:

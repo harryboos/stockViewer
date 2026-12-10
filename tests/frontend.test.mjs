@@ -995,3 +995,111 @@ test('link rendering components drop javascript and credential URLs safely', asy
   assert.ok(!tableHtml.includes('data:text/html'));
   assert.ok(!tableHtml.includes('javascript:'));
 });
+
+test('selection scorecard renders cohorts, paired head-to-head comparison, and family badges', async () => {
+  const { SelectionScorecardBody } = await server.ssrLoadModule('/components/research-panels.tsx');
+  const bench = { name: '上证指数', sampleCount: 3, averageReturnPct: 1, averageExcessPct: 4.5, outperformRate: 66.7 };
+  const star = { name: '科创50', sampleCount: 3, averageReturnPct: 1.5, averageExcessPct: 3.5, outperformRate: 66.7 };
+  const base = {
+    sampleCount: 3, totalCount: 3, trackingCount: 0, missingCount: 0,
+    averageReturnPct: 8.0, medianReturnPct: 7.5, bestReturnPct: 15.0, worstReturnPct: -2.0,
+    positiveRate: 66.7, averageDrawdownPct: -3.2, winLossRatio: 2.5,
+    benchmarks: { sh000001: bench, sh000688: star },
+  };
+  const html = renderToStaticMarkup(createElement(SelectionScorecardBody, {
+    familyFilter: 'all', strategy: '', sortBy: 'averageReturnPct',
+    data: {
+      sessions: 10, page: 1, pageSize: 10, total: 2, asOf: '2026-12-10T18:00:00+08:00',
+      summaries: [
+        { key: 'consensus:multi', name: '多策略共识（≥2种方法）', family: 'consensus', days: 2, ...base, averageReturnPct: 11.2 },
+        { key: 'ai:deepseek', name: 'deepseek-flash', family: 'ai', days: 2, ...base },
+      ],
+      cohorts: {
+        rule: { family: 'rule', label: '规则策略整体', strategyCount: 5, days: 4, ...base },
+        ai: { family: 'ai', label: 'AI 选股整体', strategyCount: 2, days: 2, ...base },
+        consensus: { family: 'consensus', label: '多策略共识（≥2种）', strategyCount: 1, days: 2, ...base, averageReturnPct: 11.2 },
+        custom: { family: 'custom', label: '自建条件策略', strategyCount: 0, days: 0, ...base, sampleCount: 0, totalCount: 0 },
+      },
+      pairedComparison: { sharedDays: 2, sharedRunDates: ['2026-11-01', '2026-11-05'], rule: base, ai: { ...base, averageReturnPct: 10.5 } },
+      entries: [],
+    },
+  }));
+  for (const text of ['规则策略整体', 'AI 选股整体', '多策略共识', '同日配对对比（2 个重叠选股日）', '盈亏比 2.50', '中位 +7.50%']) {
+    assert.ok(html.includes(text), text);
+  }
+});
+
+test('stock detail renders MA overlays, strategy pick markers, valuation percentiles, and event risk flags', async () => {
+  const { CandleChart, FundamentalsView, EventsView } = await server.ssrLoadModule('/components/stock-detail.tsx');
+  const rows = Array.from({ length: 12 }, (_, idx) => ({
+    date: `202611${String(idx + 1).padStart(2, '0')}`,
+    open: 100 + idx, high: 105 + idx, low: 98 + idx, close: 102 + idx, vol: 5000 + idx * 100, amount: 500000,
+  }));
+  const chartHtml = renderToStaticMarkup(createElement(CandleChart, {
+    rows,
+    selections: [{ date: '2026-11-10', publishedAt: '2026-11-10T18:10:00+08:00', strategy: '价格动量', reason: '动量领先', score: 90 }],
+  }));
+  for (const text of ['MA5/10/20/60', '策略标记 (1)', '策略入选：价格动量', 'chart-pick-marker']) {
+    assert.ok(chartHtml.includes(text), text);
+  }
+
+  const fundaHtml = renderToStaticMarkup(createElement(FundamentalsView, {
+    data: {
+      code: '600519', tsCode: '600519.SH', asOf: '2026-12-10T18:00:00+08:00', financialSource: '东方财富 F10 主要财务指标',
+      periods: [{
+        reportDate: '2026-09-30', reportName: '2026三季报', revenue: 133_280_000_000, revenueYoy: 1.82,
+        netProfit: 64_460_000_000, netProfitYoy: -0.25, deductNetProfit: 64_320_000_000, deductNetProfitYoy: -0.55,
+        roe: 24.47, grossMargin: 89.58, netMargin: 50.94, debtRatio: 11.9, eps: 51.53, bps: 216.95, ocfPerShare: 67.24,
+      }],
+      valuation: {
+        asOf: '2026-12-10', startDate: '2023-11-08', endDate: '2026-12-10', sampleDays: 750,
+        peTtm: { current: 23.21, percentile: 42.5, min: 18.0, median: 25.0, max: 35.0, sampleCount: 750 },
+        pb: { current: -2.0, percentile: null, min: 5.0, median: 7.0, max: 10.0, sampleCount: 750 },
+        psTtm: 10.93, pcfTtm: 17.76, dividendYield: 3.46, source: '东方财富数据中心',
+      },
+      warnings: [], note: '估值分位仅统计正值交易日。',
+    },
+  }));
+  for (const text of ['2026三季报', '近3年分位 <b>42.5%</b>', '3.46%', '不计算正估值分位']) {
+    assert.ok(fundaHtml.includes(text), text);
+  }
+
+  const eventHtml = renderToStaticMarkup(createElement(EventsView, {
+    data: {
+      code: '688981', asOf: '2026-12-10T18:00:00+08:00', source: '东方财富数据中心',
+      riskFlags: ['近90日有限售解禁：2027-01-15（占总股本 6.39%）'],
+      unlocks: [{ freeDate: '2027-01-15', shareType: '定向增发机构配售股份', freeShares: 547_182_000, marketCap: 69_492_123_000, totalRatioPct: 6.39, upcoming: true }],
+      earningsForecasts: [], dividends: [], shareholderChanges: [], warnings: [],
+    },
+  }));
+  for (const text of ['事件风险提醒', '近90日有限售解禁', '即将解禁', '6.39%']) {
+    assert.ok(eventHtml.includes(text), text);
+  }
+});
+
+test('screener table renders matched counts, watch state, and screener proxy blocks cross-site writes', async (t) => {
+  const { ScreenerResultTable } = await server.ssrLoadModule('/components/screener-view.tsx');
+  const html = renderToStaticMarkup(createElement(ScreenerResultTable, {
+    watchCodes: new Set(['600519.SH']),
+    onAddWatch() {},
+    result: {
+      tradeDate: '20261210', source: '腾讯证券 · 沪深京 A 股', asOf: '2026-12-10T15:00:00+08:00',
+      universeCount: 5583, matchedCount: 2, availableMetrics: { amount: true }, warnings: [],
+      items: [
+        { tsCode: '600519.SH', symbol: '600519', name: '贵州茅台', market: '主板', exchange: 'SSE', tradeDate: '20261210', close: 1502, pctChg: 1.2, change5d: 2.1, change10d: 3.0, change20d: 8.5, change60d: 14.0, amount: 6_000_000_000, turnoverRate: 0.32, volumeRatio: 1.1, peTtm: 22.8, pb: 6.9, totalMv: 1_877_600_000_000, floatMv: 1_877_600_000_000, mainNetInflow: 120_000_000 },
+        { tsCode: '000001.SZ', symbol: '000001', name: '平安银行', market: '主板', exchange: 'SZSE', tradeDate: '20261210', close: 12.19, pctChg: 0.5, change5d: 1.0, change10d: 1.5, change20d: 4.0, change60d: 6.0, amount: 1_700_000_000, turnoverRate: 0.73, volumeRatio: 1.15, peTtm: 5.44, pb: 0.5, totalMv: 236_500_000_000, floatMv: 236_500_000_000, mainNetInflow: 60_000_000 },
+      ],
+    },
+  }));
+  for (const text of ['命中 2 只', '全市场样本 5583 只', '贵州茅台', '已在自选', '+ 自选']) {
+    assert.ok(html.includes(text), text);
+  }
+
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('must not call backend'); });
+  const presetRoute = await server.ssrLoadModule('/app/api/screener/presets/route.ts');
+  const blocked = await presetRoute.POST(new NextRequest('http://localhost:3000/api/screener/presets', {
+    method: 'POST', headers: { 'sec-fetch-site': 'cross-site' },
+  }));
+  assert.equal(blocked.status, 403);
+  assert.equal(fetch.mock.callCount(), 0);
+});

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from bisect import bisect_left
 from datetime import datetime, date, time
+from statistics import median
 
 from . import database
 from .forecast_feedback import evaluate, retain_audited_outcome
@@ -164,31 +165,175 @@ def refresh_selections(progress) -> dict:
     return {"checked": len(batch) - waiting, "remaining": max(0, len(pending) - len(batch)) + waiting}
 
 
+def _strategy_family(key: str) -> str:
+    if key.startswith("rule:"):
+        return "rule"
+    if key.startswith("ai:"):
+        return "ai"
+    if key.startswith("custom:"):
+        return "custom"
+    if key.startswith("consensus:"):
+        return "consensus"
+    return "other"
+
+
+def _scorecard_summary(outcomes: list[dict]) -> dict:
+    base = summarize(outcomes)
+    complete = [
+        float(item["returnPct"])
+        for item in outcomes
+        if item.get("status") == "completed" and item.get("returnPct") is not None
+    ]
+    wins = [value for value in complete if value > 0]
+    losses = [value for value in complete if value < 0]
+    avg_win = round(sum(wins) / len(wins), 4) if wins else None
+    avg_loss = round(sum(losses) / len(losses), 4) if losses else None
+    win_loss_ratio = (
+        round(avg_win / abs(avg_loss), 2)
+        if avg_win is not None and avg_loss is not None and avg_loss < 0
+        else None
+    )
+    return {
+        **base,
+        "medianReturnPct": round(float(median(complete)), 4) if complete else None,
+        "bestReturnPct": round(max(complete), 4) if complete else None,
+        "worstReturnPct": round(min(complete), 4) if complete else None,
+        "avgWinPct": avg_win,
+        "avgLossPct": avg_loss,
+        "winLossRatio": win_loss_ratio,
+    }
+
+
+def _normalize_outcome(item: dict | None, now: datetime) -> dict:
+    outcome = item or {"status": "pending", "returnPct": None, "benchmarks": {}, "note": "等待核对行情"}
+    if (outcome["status"] != "completed" and outcome.get("targetDate")
+            and now >= datetime.combine(date.fromisoformat(outcome["targetDate"]), time(15, 10), database.CHINA_TZ)):
+        return {**outcome, "status": "missing_data", "note": "观察期已结束，等待完整日线核对；上次阶段表现不计入最终统计"}
+    return outcome
+
+
 def history_payload(sessions: int = 10, page: int = 1, strategy: str = "") -> dict:
     now = datetime.now(database.CHINA_TZ)
     with database.connection() as db:
         reports = [dict(row) for row in db.execute("SELECT * FROM selection_reports ORDER BY published_at DESC,id DESC")]
         saved = {(row["report_id"], row["code"]): json.loads(row["result_json"])
                  for row in db.execute("SELECT * FROM selection_outcomes WHERE sessions=?", (sessions,))}
-    groups, entries = {}, []
+    groups: dict[str, dict] = {}
+    entries = []
+    # Track per-(run_date, code) appearances across independent rule/AI strategies
+    # to construct a forward-only Multi-Strategy Consensus cohort without lookahead.
+    day_code_mentions: dict[tuple[str, str], list[tuple[str, str, dict]]] = {}
+    family_days: dict[str, set[str]] = {"rule": set(), "ai": set(), "custom": set(), "consensus": set()}
+    family_keys: dict[str, set[str]] = {"rule": set(), "ai": set(), "custom": set(), "consensus": set()}
+    family_outcomes: dict[str, list[dict]] = {"rule": [], "ai": [], "custom": [], "consensus": []}
+    outcomes_by_family_day: dict[tuple[str, str], list[dict]] = {}
+
     for report in reports:
         key = report["strategy_key"]
-        group = groups.setdefault(key, {"key": key, "name": report["name"], "outcomes": [], "days": 0})
+        family = _strategy_family(key)
+        run_date = report["run_date"]
+        group = groups.setdefault(key, {"key": key, "name": report["name"], "family": family, "outcomes": [], "days": 0})
         group["days"] += 1
+        if family in family_days:
+            family_days[family].add(run_date)
+            family_keys[family].add(key)
         picks = []
         for pick in json.loads(report["picks_json"]):
-            item = saved.get((report["id"], pick["code"])) or {
-                "status": "pending", "returnPct": None, "benchmarks": {}, "note": "等待核对行情"}
-            if (item["status"] != "completed" and item.get("targetDate")
-                    and now >= datetime.combine(date.fromisoformat(item["targetDate"]), time(15, 10), database.CHINA_TZ)):
-                item = {**item, "status": "missing_data", "note": "观察期已结束，等待完整日线核对；上次阶段表现不计入最终统计"}
+            item = _normalize_outcome(saved.get((report["id"], pick["code"])), now)
             group["outcomes"].append(item)
+            if family in family_outcomes:
+                family_outcomes[family].append(item)
+                outcomes_by_family_day.setdefault((family, run_date), []).append(item)
+            if family in ("rule", "ai"):
+                day_code_mentions.setdefault((run_date, pick["code"]), []).append((key, report["published_at"], item))
             picks.append({**pick, "outcome": item})
         if not strategy or strategy == key:
-            entries.append({"id": report["id"], "runDate": report["run_date"], "strategyKey": key,
+            entries.append({"id": report["id"], "runDate": run_date, "strategyKey": key, "family": family,
                             "name": report["name"], "publishedAt": report["published_at"], "picks": picks,
-                            "origin": report['origin']})
-    summaries = [{"key": key, "name": group["name"], "days": group["days"], **summarize(group["outcomes"])}
-                 for key, group in groups.items()]
-    return {"summaries": summaries, "entries": entries[(page - 1) * 10:page * 10], "total": len(entries),
-            "page": page, "pageSize": 10, "sessions": sessions, "asOf": database.now_iso()}
+                            "origin": report["origin"]})
+
+    # Multi-Strategy Consensus cohort: stocks picked by >=2 distinct rule/AI
+    # strategies on the same run_date. Use the latest published_at among agreeing
+    # reports so entry timing is never earlier than consensus confirmation.
+    consensus_outcomes: list[dict] = []
+    consensus_days: set[str] = set()
+    for (run_date, _code), mentions in sorted(day_code_mentions.items()):
+        distinct_strategies = {strategy_key for strategy_key, _, _ in mentions}
+        if len(distinct_strategies) < 2:
+            continue
+        latest_item = max(mentions, key=lambda item: item[1])[2]
+        consensus_outcomes.append(latest_item)
+        consensus_days.add(run_date)
+    if consensus_outcomes:
+        family_outcomes["consensus"] = consensus_outcomes
+        family_days["consensus"] = consensus_days
+        family_keys["consensus"] = {"consensus:multi"}
+
+    summaries = [
+        {"key": key, "name": group["name"], "family": group["family"], "days": group["days"],
+         **_scorecard_summary(group["outcomes"])}
+        for key, group in groups.items()
+    ]
+    if consensus_outcomes:
+        summaries.append({
+            "key": "consensus:multi",
+            "name": "多策略共识（≥2种方法）",
+            "family": "consensus",
+            "days": len(consensus_days),
+            **_scorecard_summary(consensus_outcomes),
+        })
+    summaries.sort(key=lambda row: (
+        row["sampleCount"] > 0,
+        row["averageReturnPct"] if row["averageReturnPct"] is not None else float("-inf"),
+        row["sampleCount"],
+        row["key"],
+    ), reverse=True)
+
+    cohort_labels = {
+        "rule": "规则策略整体",
+        "ai": "AI 选股整体",
+        "consensus": "多策略共识（≥2种）",
+        "custom": "自建条件策略",
+    }
+    cohorts = {
+        family: {
+            "family": family,
+            "label": cohort_labels[family],
+            "strategyCount": len(family_keys[family]),
+            "days": len(family_days[family]),
+            **_scorecard_summary(family_outcomes[family]),
+        }
+        for family in ("rule", "ai", "consensus", "custom")
+    }
+
+    # Apples-to-apples paired comparison on exact run_dates where BOTH rules and AI
+    # have completed outcomes (avoids comparing 30 rule days against 3 AI days).
+    completed_rule_days = {
+        day for (fam, day), items in outcomes_by_family_day.items()
+        if fam == "rule" and any(item.get("status") == "completed" and item.get("returnPct") is not None for item in items)
+    }
+    completed_ai_days = {
+        day for (fam, day), items in outcomes_by_family_day.items()
+        if fam == "ai" and any(item.get("status") == "completed" and item.get("returnPct") is not None for item in items)
+    }
+    shared_days = sorted(completed_rule_days & completed_ai_days)
+    paired_rule = [item for day in shared_days for item in outcomes_by_family_day.get(("rule", day), [])]
+    paired_ai = [item for day in shared_days for item in outcomes_by_family_day.get(("ai", day), [])]
+    paired_comparison = {
+        "sharedDays": len(shared_days),
+        "sharedRunDates": shared_days[-10:],
+        "rule": _scorecard_summary(paired_rule),
+        "ai": _scorecard_summary(paired_ai),
+    }
+
+    return {
+        "summaries": summaries,
+        "cohorts": cohorts,
+        "pairedComparison": paired_comparison,
+        "entries": entries[(page - 1) * 10:page * 10],
+        "total": len(entries),
+        "page": page,
+        "pageSize": 10,
+        "sessions": sessions,
+        "asOf": database.now_iso(),
+    }

@@ -281,6 +281,11 @@ class MarketDataService:
                     "pb": number_or_none(row.get("市净率")),
                     "totalMv": number_or_none(row.get("总市值")),
                     "floatMv": number_or_none(row.get("流通市值")),
+                    "change5d": number_or_none(row.get("5日涨跌幅")),
+                    "change10d": number_or_none(row.get("10日涨跌幅")),
+                    "change20d": number_or_none(row.get("20日涨跌幅")),
+                    "change60d": number_or_none(row.get("60日涨跌幅")),
+                    "mainNetInflow": number_or_none(row.get("主力净流入")),
                     "source": source,
                     "fetchedAt": fetched_at,
                 }

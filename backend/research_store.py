@@ -62,6 +62,11 @@ def initialize(db) -> None:
         CREATE TABLE IF NOT EXISTS ai_attempts (
             token TEXT PRIMARY KEY, provider TEXT NOT NULL, started_at TEXT NOT NULL,
             finished_at TEXT, status TEXT NOT NULL, stage TEXT, calls INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS custom_strategies (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
+            description TEXT NOT NULL DEFAULT '', filters_json TEXT NOT NULL,
+            sort_by TEXT NOT NULL DEFAULT 'amount', sort_dir TEXT NOT NULL DEFAULT 'desc',
+            pick_limit INTEGER NOT NULL DEFAULT 10, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_selection_reports_published ON selection_reports(published_at DESC,id DESC);
         CREATE INDEX IF NOT EXISTS idx_selection_outcomes_sessions ON selection_outcomes(sessions,report_id,code);
         CREATE INDEX IF NOT EXISTS idx_research_cache_updated ON research_cache(updated_at);

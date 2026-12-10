@@ -1,5 +1,8 @@
-@import 'tailwindcss';
+@import 'tailwindcss' source(none);
 @import './research.css';
+@source './';
+@source '../components';
+@source '../lib';
 
 :root {
   --ink: #172019;
